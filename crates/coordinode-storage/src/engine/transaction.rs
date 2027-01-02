@@ -23,9 +23,9 @@
 //! write-concern-aware flush) still lives in the query engine, which drains
 //! these buffers via the `take_*` accessors.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
+use coordinode_core::budget::{table_bytes, table_growth};
 use coordinode_core::graph::edge::PostingList;
 use coordinode_core::txn::invariant::{Claim, ClaimSet};
 use coordinode_core::txn::proposal::{
@@ -36,9 +36,11 @@ use coordinode_core::txn::sought::SoughtMatch;
 use coordinode_core::txn::timestamp::{Timestamp, TimestampOracle};
 use coordinode_core::txn::write_concern::{Journal, WriteConcern};
 
+use crate::engine::cardinality::{CountChanges, TouchedType};
 use crate::engine::coordinator::{MultiModalCoordinator, OccScope, SnapshotPin};
 use crate::engine::core::StorageEngine;
 use crate::engine::merge::{encode_add_batch, encode_counter_delta, encode_remove};
+use crate::engine::node_deltas::NodeDeltas;
 use crate::engine::open_txns::OpenTransaction;
 use crate::engine::partition::Partition;
 use crate::engine::{KeepRevision, StorageSnapshot};
@@ -52,6 +54,17 @@ pub type KvPair = (Vec<u8>, Vec<u8>);
 /// prefix or a range finds its own writes by a range, not by reading them
 /// all.
 pub type WriteBuffer = BTreeMap<(Partition, Vec<u8>), Option<Vec<u8>>>;
+
+/// The claims [`Transaction::written_definitions`] makes, not yet stated.
+struct WrittenUnder<'b> {
+    claims: Vec<Claim>,
+    /// The bytes of the list.
+    places: usize,
+    /// The most bytes of the names the claims own.
+    names: usize,
+    /// Pays for the list and the names.
+    paid: Option<coordinode_core::budget::MemoryCharge<'b>>,
+}
 
 /// Per-statement commit policy passed to [`Transaction::commit`]. These are
 /// execution-context concerns (durability level, replication wiring), not part
@@ -111,7 +124,7 @@ pub enum CommitError {
     RefusedByLog(String),
     /// Underlying storage failure during flush.
     #[error(transparent)]
-    Storage(#[from] StorageError),
+    Storage(StorageError),
     /// Encoding / replication-pipeline failure.
     #[error("{0}")]
     Serialization(String),
@@ -315,6 +328,17 @@ pub enum CommitError {
     },
 }
 
+impl From<StorageError> for CommitError {
+    /// A read the statement's budget stopped is the budget's refusal, not a
+    /// failure of the storage.
+    fn from(error: StorageError) -> Self {
+        match error {
+            StorageError::Budget(stop) => Self::Budget(stop),
+            error => Self::Storage(error),
+        }
+    }
+}
+
 impl CommitError {
     /// Whether this answer to writes already given to the log or the engine
     /// says that none of them applied or will. Anything it leaves open,
@@ -459,13 +483,14 @@ fn admission_refusal_to_commit(refusal: crate::engine::pending::Refusal) -> Comm
 
 /// How a record built on at an engine condition is rewritten over the value
 /// that moved it ([`Transaction::accept_condition_rebasing`]): given the
-/// value standing at the commit and the attempt's own staged value, the value
-/// to write instead, or `None` when the attempt's write cannot stand on what
-/// was written; an error for a value it cannot read, which fails the commit
-/// rather than passing for a conflict. What the value means is the caller's;
-/// the engine does not read it.
-pub type ConditionRebase =
-    Box<dyn Fn(&[u8], &[u8]) -> StorageResult<Option<Vec<u8>>> + Send + Sync>;
+/// value standing at the commit and the attempt's own staged value, it
+/// rewrites the staged one in place and answers `true`, or leaves it and
+/// answers `false` when the attempt's write cannot stand on what was written;
+/// an error for a value it cannot read, which fails the commit rather than
+/// passing for a conflict. The staged buffer is paid for by its capacity: a
+/// rewrite longer than that is the caller's to pay for. What the value means
+/// is the caller's; the engine does not read it.
+pub type ConditionRebase = Box<dyn Fn(&[u8], &mut Vec<u8>) -> StorageResult<bool> + Send + Sync>;
 
 /// A record built on as written at a version ([`Transaction::accept`]): the
 /// condition stated for it, by its place among the attempt's conditions,
@@ -565,10 +590,9 @@ pub struct Transaction<'a> {
     /// only order that key will ever have. A transaction that removes an edge
     /// and writes it again means it to be there at the end.
     merge_adj_ops: Vec<(Vec<u8>, AdjOp)>,
-    /// Buffered node merge operands: `(node key, operand bytes)`. Read-modify
-    /// -write document deltas (SET nested path) materialise these against the
-    /// node record before a read; drained at commit.
-    merge_node_deltas: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Buffered document deltas of node records, found by the record: a read
+    /// of one applies its own to it. Drained at commit.
+    merge_node_deltas: NodeDeltas,
     /// Buffered counter merge deltas: `counter key -> summed signed delta`.
     /// Commutative increments on the `counter:` partition (statistics
     /// counters, degree caches); bypass OCC like the other merge buffers.
@@ -584,6 +608,12 @@ pub struct Transaction<'a> {
     /// The budget of the statement staging writes now, which each staged
     /// write is charged to before it is buffered; `None` charges nothing.
     write_budget: Option<std::sync::Arc<coordinode_core::budget::QueryBudget>>,
+    /// What was staged before `write_budget` was set, which it did not pay
+    /// for; `None` when it paid for everything staged.
+    earlier: Option<EarlierWrites>,
+    /// What `write_budget` paid for the collections writes are staged in,
+    /// beside what lies in them.
+    room: StagingRoom,
     /// The refusal that stopped staging: nothing is staged after it, and
     /// commit refuses.
     budget_refusal: Option<coordinode_core::budget::BudgetStop>,
@@ -693,11 +723,6 @@ pub struct Transaction<'a> {
     /// keys instead of being refused by it
     /// ([`Self::wait_in_turn_for_overlapping_commits`]).
     overlap_in_turn: bool,
-    /// The changes to kept cardinality counts this commit derived from its
-    /// staged edge effects. Derived anew by each commit attempt rather than
-    /// added to [`Self::merge_counter_deltas`], so an attempt that fails
-    /// after deriving leaves nothing a later one would count twice.
-    kept_counts: rustc_hash::FxHashMap<Vec<u8>, i64>,
     /// The client operation this attempt carries out, and what it means
     /// ([`Self::bind_operation`]).
     operation: Option<(
@@ -805,7 +830,7 @@ pub struct TransactionState {
     write_buffer: WriteBuffer,
     occ_scope: Option<OccScope>,
     merge_adj_ops: Vec<(Vec<u8>, AdjOp)>,
-    merge_node_deltas: Vec<(Vec<u8>, Vec<u8>)>,
+    merge_node_deltas: NodeDeltas,
     merge_counter_deltas: HashMap<Vec<u8>, i64>,
     /// The attempt's stated conditions. Parked with the rest of its state,
     /// because an interactive transaction is one attempt across statements
@@ -867,23 +892,216 @@ pub struct TransactionState {
     catalog_changes: Vec<MetadataCommand>,
 }
 
-/// Bytes the write buffer holds for one staged key beside the key and value
-/// themselves.
-const STAGED_WRITE: usize =
-    core::mem::size_of::<((Partition, Vec<u8>), Option<Vec<u8>>)>() + core::mem::size_of::<u64>();
-/// Bytes one staged row of a `STORAGE COLUMNAR` table holds beside its key and
-/// value.
-#[cfg(feature = "columnar")]
-const STAGED_ROW: usize = core::mem::size_of::<(Vec<u8>, Vec<u8>)>() + core::mem::size_of::<u64>();
-/// Bytes one staged adjacency operand holds beside its key.
-const STAGED_ADJ: usize = core::mem::size_of::<(Vec<u8>, AdjOp)>();
 /// Bytes one staged adjacency operand counts for beside its key in
 /// [`TransactionState::buffered_bytes`]: the member it adds or removes.
 const ADJ_OPERAND: usize = core::mem::size_of::<u64>();
-/// Bytes one staged node delta holds beside its key and operand.
-const STAGED_DELTA: usize = core::mem::size_of::<(Vec<u8>, Vec<u8>)>();
-/// Bytes one staged counter holds beside its key.
-const STAGED_COUNTER: usize = core::mem::size_of::<(Vec<u8>, i64)>() + core::mem::size_of::<u64>();
+
+/// The key of a staged write.
+type StagedKey = (Partition, Vec<u8>);
+type LabelIds = Vec<coordinode_core::schema::label_id::LabelId>;
+
+/// What the running statement paid for the collections of a transaction: all
+/// of a list or a table once it grew under its budget and none before, and
+/// the nodes it added to the ordered maps. It stays paid until the statement
+/// ends, in use or not, and is used again for nothing.
+#[derive(Default)]
+struct StagingRoom {
+    /// Slots of the adjacency operands, the counters and the keys to check
+    /// after the last statement.
+    adj_slots: usize,
+    counter_slots: usize,
+    check_slots: usize,
+    writes: TreeRoom,
+    stamped: TreeRoom,
+    node_deltas: TreeRoom,
+    node_bases: TreeRoom,
+    removed_edges: TreeRoom,
+    implications: TreeRoom,
+}
+
+/// Bytes a record staged under `prefix` takes besides its value: the key the
+/// commit stores carries its timestamp after the prefix.
+fn stamped_key(prefix: &[u8]) -> usize {
+    prefix.len() + size_of::<u64>()
+}
+
+/// The keyed lists a transaction stages in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Staged {
+    /// The write buffer.
+    Write,
+    /// Records the commit stamps with its timestamp.
+    Stamped,
+}
+
+/// A write reserved and about to be staged.
+struct Admitted {
+    key: StagedKey,
+    /// All that was reserved for it.
+    bytes: usize,
+    /// Of them, for the map to grow.
+    growth: usize,
+}
+
+/// The keys of one keyed list the running statement wrote.
+type RewrittenKeys = ((Staged, Partition), rustc_hash::FxHashSet<Vec<u8>>);
+
+/// The keys the running statement wrote since it began: what they hold now is
+/// its own. A handful of lists at most, so finding one compares a few pairs.
+#[derive(Default)]
+struct Rewritten(Vec<RewrittenKeys>);
+
+impl Rewritten {
+    fn keys(&self, list: Staged, part: Partition) -> Option<&rustc_hash::FxHashSet<Vec<u8>>> {
+        let of = (list, part);
+        self.0
+            .iter()
+            .find(|(at, _)| *at == of)
+            .map(|(_, keys)| keys)
+    }
+
+    fn holds(&self, list: Staged, part: Partition, key: &[u8]) -> bool {
+        self.keys(list, part).is_some_and(|keys| keys.contains(key))
+    }
+
+    /// The bytes [`Self::note`] allocates for `key`, which is not held yet.
+    fn takes(&self, list: Staged, part: Partition, key: &[u8]) -> usize {
+        let room = match self.keys(list, part) {
+            Some(keys) => table_growth::<Vec<u8>>(keys.len(), keys.capacity()) as usize,
+            None => growth_of(&self.0) + table_growth::<Vec<u8>>(0, 0) as usize,
+        };
+        room + key.len()
+    }
+
+    /// Note `key`. Returns the bytes freed by what grew for it.
+    fn note(&mut self, list: Staged, part: Partition, key: &[u8]) -> usize {
+        let of = (list, part);
+        let mut freed = 0;
+        let at = match self.0.iter().position(|(at, _)| *at == of) {
+            Some(at) => at,
+            None => {
+                let mut paid = self.0.capacity();
+                freed += grow_full(&mut self.0, &mut paid);
+                self.0.push((of, rustc_hash::FxHashSet::default()));
+                self.0.len() - 1
+            }
+        };
+        let keys = &mut self.0[at].1;
+        if keys.len() == keys.capacity() {
+            freed += table_bytes::<Vec<u8>>(keys.capacity()) as usize;
+            keys.reserve(1);
+        }
+        keys.insert(key.to_vec());
+        freed
+    }
+}
+
+/// What a transaction held staged when its running statement began, paid for
+/// by the statements before.
+#[derive(Default)]
+struct EarlierWrites {
+    rewritten: Rewritten,
+    /// The place the first node delta of the running statement takes: every
+    /// one before it is theirs.
+    deltas: u64,
+    /// How many adjacency operands are left of theirs, the first of the list.
+    adj_ops: usize,
+}
+
+/// Slots a full list of `slots` grows to: twice as many, four at least.
+fn grown(slots: usize) -> usize {
+    (2 * slots).max(4)
+}
+
+/// Bytes the allocation `list` moves to takes when it is full, to hold one
+/// more; nothing while it has a free slot.
+fn growth_of<T>(list: &Vec<T>) -> usize {
+    if list.len() < list.capacity() {
+        return 0;
+    }
+    grown(list.capacity()) * core::mem::size_of::<T>()
+}
+
+/// Move a full `list` to the allocation [`growth_of`] told, paid for by now.
+/// `paid` is how many slots of the list the running statement paid for: all of
+/// them from here on. Returns the bytes of the ones freed it had paid for.
+fn grow_full<T>(list: &mut Vec<T>, paid: &mut usize) -> usize {
+    if list.len() < list.capacity() {
+        return 0;
+    }
+    let slots = grown(list.capacity());
+    list.reserve_exact(slots - list.len());
+    debug_assert_eq!(list.capacity(), slots, "the list took more than was paid");
+    core::mem::replace(paid, slots) * core::mem::size_of::<T>()
+}
+
+/// Put `keys` in order, each once, where they are. A long list is ordered part
+/// by part, `budget` asked between them whether to go on.
+///
+/// # Errors
+///
+/// The budget's stop: the keys are all there, in some order.
+fn order_each_once(
+    keys: &mut Vec<Vec<u8>>,
+    budget: Option<&coordinode_core::budget::QueryBudget>,
+) -> Result<(), coordinode_core::budget::BudgetStop> {
+    /// Ordered at once: well within a millisecond.
+    const PART: usize = 4096;
+    fn order(
+        keys: &mut [Vec<u8>],
+        budget: &coordinode_core::budget::QueryBudget,
+    ) -> Result<(), coordinode_core::budget::BudgetStop> {
+        if keys.len() <= PART {
+            keys.sort_unstable();
+            return Ok(());
+        }
+        budget.check()?;
+        let (before, _, after) = keys.select_nth_unstable(keys.len() / 2);
+        order(before, budget)?;
+        order(after, budget)
+    }
+    match budget {
+        // Keys written in order, as an import's are, are only looked through.
+        Some(budget) if keys.len() > PART => {
+            if !keys.is_sorted() {
+                order(keys, budget)?;
+            }
+            budget.check()?;
+        }
+        _ => keys.sort_unstable(),
+    }
+    keys.dedup();
+    Ok(())
+}
+
+/// Take out of `list` what `freed` tells the bytes of, the first `earlier` of
+/// it staged by earlier statements. The list keeps its slots. Returns the
+/// bytes freed that the running statement paid for.
+fn withdraw<T>(
+    list: &mut Vec<T>,
+    earlier: Option<&mut usize>,
+    freed: impl Fn(&T) -> Option<usize>,
+) -> usize {
+    let theirs = earlier.as_deref().copied().unwrap_or(0);
+    let (mut at, mut theirs_gone, mut own) = (0, 0, 0);
+    list.retain(|entry| {
+        let is_theirs = at < theirs;
+        at += 1;
+        let Some(bytes) = freed(entry) else {
+            return true;
+        };
+        if is_theirs {
+            theirs_gone += 1;
+        } else {
+            own += bytes;
+        }
+        false
+    });
+    if let Some(earlier) = earlier {
+        *earlier -= theirs_gone;
+    }
+    own
+}
 
 /// One staged adjacency operand. Kept as a sequence rather than as two sets
 /// because an add and a remove of the same member do not commute.
@@ -1162,10 +1380,12 @@ impl<'a> Transaction<'a> {
             write_buffer: WriteBuffer::new(),
             occ_scope: None,
             merge_adj_ops: Vec::new(),
-            merge_node_deltas: Vec::new(),
+            merge_node_deltas: NodeDeltas::default(),
             merge_counter_deltas: HashMap::new(),
             counter_overflow: None,
             write_budget: None,
+            earlier: None,
+            room: StagingRoom::default(),
             budget_refusal: None,
             claims: ClaimSet::new(),
             schema_reads: ClaimSet::new(),
@@ -1194,7 +1414,6 @@ impl<'a> Transaction<'a> {
             pressure_exempt: false,
             overlap_wait: None,
             overlap_in_turn: false,
-            kept_counts: rustc_hash::FxHashMap::default(),
             operation: None,
             actor: None,
             effects: EffectContext::default(),
@@ -1340,11 +1559,43 @@ impl<'a> Transaction<'a> {
 
     /// Charge what this transaction stages from now on to `budget`, the
     /// running statement's: each staged write reserves its bytes, for the
-    /// rest of the statement, before it is buffered. `None` charges nothing.
+    /// rest of the statement, before it is buffered. What it paid for
+    /// a write replaced or withdrawn is given back when that is freed; what an
+    /// earlier statement staged was paid from another budget, and gives this
+    /// one nothing. `None` charges nothing.
     pub fn charge_writes_to(
         &mut self,
         budget: Option<std::sync::Arc<coordinode_core::budget::QueryBudget>>,
     ) {
+        let same = match (&self.write_budget, &budget) {
+            (Some(held), Some(set)) => std::sync::Arc::ptr_eq(held, set),
+            _ => false,
+        };
+        if !same {
+            let staged = !self.write_buffer.is_empty()
+                || !self.stamped.is_empty()
+                || !self.merge_node_deltas.is_empty()
+                || !self.merge_adj_ops.is_empty();
+            self.earlier = (staged && budget.is_some()).then(|| EarlierWrites {
+                deltas: self.merge_node_deltas.next_place(),
+                adj_ops: self.merge_adj_ops.len(),
+                ..EarlierWrites::default()
+            });
+            let effects = &self.effects;
+            self.room = StagingRoom {
+                writes: TreeRoom::found::<StagedKey, Option<Vec<u8>>>(self.write_buffer.len()),
+                stamped: TreeRoom::found::<StagedKey, Vec<u8>>(self.stamped.len()),
+                node_deltas: TreeRoom::found::<Vec<u8>, Vec<u8>>(self.merge_node_deltas.len()),
+                node_bases: TreeRoom::found::<Vec<u8>, LabelIds>(effects.nodes.len()),
+                removed_edges: TreeRoom::found::<Vec<u8>, ()>(effects.removed_edges.len()),
+                implications: TreeRoom::found::<coordinode_core::schema::label_id::LabelId, LabelIds>(
+                    effects.implications.len(),
+                ),
+                ..StagingRoom::default()
+            };
+            #[cfg(feature = "columnar")]
+            self.tables.pay_rows_anew();
+        }
         self.write_budget = budget;
     }
 
@@ -1394,6 +1645,143 @@ impl<'a> Transaction<'a> {
             Err(stop) => {
                 self.budget_refusal = Some(stop);
                 Err(stop)
+            }
+        }
+    }
+
+    /// Buffer one more adjacency operand of `adj_key`, paid for with the
+    /// growth of a full list before either is allocated. A refused one is
+    /// recorded and fails the statement and the commit.
+    fn stage_adj_op(&mut self, adj_key: &[u8], op: AdjOp) {
+        let bytes = growth_of(&self.merge_adj_ops) + adj_key.len();
+        if self.admit_staged(bytes).is_err() {
+            return;
+        }
+        if self.write_budget.is_some() {
+            let freed = grow_full(&mut self.merge_adj_ops, &mut self.room.adj_slots);
+            self.give_back(freed);
+        }
+        if let Some(held) = &mut self.held_bytes {
+            *held += adj_key.len() + ADJ_OPERAND;
+        }
+        self.merge_adj_ops.push((adj_key.to_vec(), op));
+    }
+
+    /// Give back `bytes` paid for memory just freed.
+    fn give_back(&self, bytes: usize) {
+        if let Some(budget) = &self.write_budget {
+            // The size of memory that was held fits in u64.
+            budget.give_back_kept(bytes as u64);
+        }
+    }
+
+    /// Reserve `bytes` for a write of `key` about to be staged in `list`,
+    /// what telling it from an earlier statement's takes, and the nodes the
+    /// map makes for it. A refused write leaves nothing reserved.
+    fn admit_write(
+        &mut self,
+        list: Staged,
+        part: Partition,
+        key: &[u8],
+        bytes: usize,
+    ) -> Result<Admitted, coordinode_core::budget::BudgetStop> {
+        let told = match &self.earlier {
+            Some(earlier) if !earlier.rewritten.holds(list, part, key) => {
+                earlier.rewritten.takes(list, part, key)
+            }
+            _ => 0,
+        };
+        self.admit_staged(bytes + told)?;
+        let key = (part, key.to_vec());
+        let growth = self.map_growth(list, &key);
+        if growth > 0
+            && let Err(stop) = self.admit_staged(growth)
+        {
+            self.give_back(bytes + told);
+            return Err(stop);
+        }
+        Ok(Admitted {
+            key,
+            bytes: bytes + told + growth,
+            growth,
+        })
+    }
+
+    /// Bytes the map of `list` allocates to hold `key` too. The map is
+    /// searched for it only when one more key would need them.
+    fn map_growth(&self, list: Staged, key: &StagedKey) -> usize {
+        if self.write_budget.is_none() {
+            return 0;
+        }
+        let (growth, held) = match list {
+            Staged::Write => {
+                let len = self.write_buffer.len();
+                let growth = self.room.writes.growth::<StagedKey, Option<Vec<u8>>>(len);
+                (growth, growth > 0 && self.write_buffer.contains_key(key))
+            }
+            Staged::Stamped => {
+                let len = self.stamped.len();
+                let growth = self.room.stamped.growth::<StagedKey, Vec<u8>>(len);
+                (growth, growth > 0 && self.stamped.contains_key(key))
+            }
+        };
+        if held { 0 } else { growth }
+    }
+
+    /// Note that the write of `key` in `list` is the running statement's from
+    /// now on. Returns whether the one it replaces, if any, was already.
+    fn take_over(&mut self, list: Staged, part: Partition, key: &[u8]) -> bool {
+        let freed = match &mut self.earlier {
+            Some(earlier) if !earlier.rewritten.holds(list, part, key) => {
+                earlier.rewritten.note(list, part, key)
+            }
+            _ => return true,
+        };
+        self.give_back(freed);
+        false
+    }
+
+    /// Make the value of an admitted write, `len` bytes of the reserved ones
+    /// being its own: one `encode` failed to make is not staged, and all that
+    /// was reserved for it is given back.
+    fn encode_admitted<E>(
+        &self,
+        admitted: &Admitted,
+        len: usize,
+        encode: impl FnOnce(usize) -> Result<Vec<u8>, E>,
+    ) -> Result<Vec<u8>, E> {
+        let value = encode(len).inspect_err(|_| self.give_back(admitted.bytes))?;
+        debug_assert!(value.capacity() <= len, "the value outgrew what was paid");
+        if value.capacity() < len {
+            self.give_back(len - value.capacity());
+        }
+        Ok(value)
+    }
+
+    /// Buffer the write of `value` that was `admitted`.
+    fn stage_write(&mut self, admitted: Admitted, value: Option<Vec<u8>>) {
+        let Admitted { key, growth, .. } = admitted;
+        let paid = self.take_over(Staged::Write, key.0, &key.1);
+        let key_len = key.1.len();
+        let value_len = value.as_ref().map_or(0, Vec::len);
+        let replaced = self.write_buffer.insert(key, value);
+        if let Some(held) = &mut self.held_bytes {
+            *held += value_len;
+            match &replaced {
+                None => *held += key_len,
+                // The key was counted with what it held until now.
+                Some(old) => *held -= old.as_ref().map_or(0, Vec::len),
+            }
+        }
+        match replaced {
+            None => self.room.writes.add(growth),
+            Some(old) => {
+                let held = old.as_ref().map_or(0, Vec::capacity);
+                // Freed before its room is anyone else's.
+                drop(old);
+                if paid {
+                    self.give_back(key_len + held);
+                }
             }
         }
     }
@@ -1577,6 +1965,8 @@ impl<'a> Transaction<'a> {
             counter_overflow: None,
             // Charged per statement: the next one names its own budget.
             write_budget: None,
+            earlier: None,
+            room: StagingRoom::default(),
             budget_refusal: state.budget_refusal,
             claims: state.claims,
             schema_reads: state.schema_reads,
@@ -1607,7 +1997,6 @@ impl<'a> Transaction<'a> {
             pressure_exempt: false,
             overlap_wait: None,
             overlap_in_turn: false,
-            kept_counts: rustc_hash::FxHashMap::default(),
             operation: None,
             actor: state.actor,
             effects: state.effects,
@@ -1636,14 +2025,18 @@ impl<'a> Transaction<'a> {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> StorageResult<()> {
-        self.admit_staged(STAGED_ROW + key.len() + value.len())?;
+        let growth = match self.write_budget {
+            Some(_) => self.tables.row_growth((table, label), &key),
+            None => 0,
+        };
+        self.admit_staged(growth + key.capacity() + value.capacity())?;
         let (key_len, value_len) = (key.len(), value.len());
         let replaced = self.tables.stage_row(
             self.engine,
             self.read_ts.as_raw(),
             (table, label),
-            key,
-            value,
+            (key, value),
+            growth,
         )?;
         if let Some(held) = &mut self.held_bytes {
             *held += value_len;
@@ -1917,11 +2310,8 @@ impl<'a> Transaction<'a> {
         let unknown = || S::keep(|| crate::engine::UNKNOWN_REVISION);
         // Read-your-own-writes: a value this transaction wrote shadows storage
         // and is deliberately NOT added to the OCC read-set (you cannot
-        // conflict with yourself). A statement that wrote nothing, every read,
-        // looks nothing up there and builds no key to look it up by.
-        if !self.write_buffer.is_empty()
-            && let Some(buffered) = self.write_buffer.get(&(part, key.to_vec()))
-        {
+        // conflict with yourself).
+        if let Some(buffered) = written_at(&self.write_buffer, part, key) {
             return Ok(read(buffered.as_deref().map(|value| (value, unknown()))));
         }
         match self.snapshot {
@@ -1930,10 +2320,9 @@ impl<'a> Transaction<'a> {
                 .with_snapshot_record(&snap, part, key, |record| {
                     read(record.map(|(value, revision)| (value, S::keep(|| revision))))
                 }),
-            None => {
-                let value = self.engine.get(part, key)?;
-                Ok(read(value.as_deref().map(|value| (value, unknown()))))
-            }
+            None => self.engine.with_latest_value(part, key, |value| {
+                read(value.map(|value| (value, unknown())))
+            }),
         }
     }
 
@@ -1941,27 +2330,39 @@ impl<'a> Transaction<'a> {
     /// straight to the engine.
     pub fn put(&mut self, part: Partition, key: &[u8], value: &[u8]) -> StorageResult<()> {
         if self.oracle.is_some() {
-            self.admit_staged(STAGED_WRITE + key.len() + value.len())?;
-            self.buffer_write(part, key, Some(value.to_vec()));
+            let bytes = key.len() + value.len();
+            let admitted = self.admit_write(Staged::Write, part, key, bytes)?;
+            self.stage_write(admitted, Some(value.to_vec()));
             Ok(())
         } else {
             self.engine.put(part, key, value)
         }
     }
 
-    /// Buffer `value`, or a tombstone, under `key` of `part`, in place of what
-    /// is buffered there.
-    fn buffer_write(&mut self, part: Partition, key: &[u8], value: Option<Vec<u8>>) {
-        let value_len = value.as_ref().map_or(0, Vec::len);
-        let replaced = self.write_buffer.insert((part, key.to_vec()), value);
-        if let Some(held) = &mut self.held_bytes {
-            *held += value_len;
-            match replaced {
-                None => *held += key.len(),
-                // The key was counted with what it held until now.
-                Some(replaced) => *held -= replaced.map_or(0, |value| value.len()),
-            }
+    /// [`Self::put`] of a value of at most `len` bytes that does not exist yet:
+    /// `encode` makes it once it is paid for, and what it made is staged
+    /// itself, not a copy of it.
+    ///
+    /// # Errors
+    ///
+    /// The budget's refusal, before `encode` is called; what `encode`
+    /// failed with; a storage failure.
+    pub fn put_encoded<E: From<StorageError>>(
+        &mut self,
+        part: Partition,
+        key: &[u8],
+        len: usize,
+        encode: impl FnOnce(usize) -> Result<Vec<u8>, E>,
+    ) -> Result<(), E> {
+        if self.oracle.is_none() {
+            return Ok(self.engine.put(part, key, &encode(len)?)?);
         }
+        let admitted = self
+            .admit_write(Staged::Write, part, key, key.len() + len)
+            .map_err(StorageError::from)?;
+        let value = self.encode_admitted(&admitted, len, encode)?;
+        self.stage_write(admitted, Some(value));
+        Ok(())
     }
 
     /// Stage `value` under `prefix` followed by this attempt's commit
@@ -1983,12 +2384,43 @@ impl<'a> Transaction<'a> {
         prefix: &[u8],
         value: &[u8],
     ) -> StorageResult<()> {
+        self.put_stamped_encoded(part, prefix, value.len(), |_| Ok(value.to_vec()))
+    }
+
+    /// [`Self::put_stamped`] of a value of at most `len` bytes that does not
+    /// exist yet, made and staged as [`Self::put_encoded`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::put_stamped`], before `encode` is called, or what it
+    /// failed with.
+    pub fn put_stamped_encoded<E: From<StorageError>>(
+        &mut self,
+        part: Partition,
+        prefix: &[u8],
+        len: usize,
+        encode: impl FnOnce(usize) -> Result<Vec<u8>, E>,
+    ) -> Result<(), E> {
         if self.oracle.is_none() {
-            return Err(StorageError::NoCommitTimestamp);
+            return Err(StorageError::NoCommitTimestamp.into());
         }
-        // The key the commit stores carries its timestamp after the prefix.
-        self.admit_staged(STAGED_WRITE + prefix.len() + size_of::<u64>() + value.len())?;
-        self.stamped.insert((part, prefix.to_vec()), value.to_vec());
+        let stored = stamped_key(prefix);
+        let admitted = self
+            .admit_write(Staged::Stamped, part, prefix, stored + len)
+            .map_err(StorageError::from)?;
+        let value = self.encode_admitted(&admitted, len, encode)?;
+        let paid = self.take_over(Staged::Stamped, part, prefix);
+        match self.stamped.insert(admitted.key, value) {
+            None => self.room.stamped.add(admitted.growth),
+            Some(old) => {
+                let held = old.capacity();
+                // Freed before its room is anyone else's.
+                drop(old);
+                if paid {
+                    self.give_back(stored + held);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2012,15 +2444,32 @@ impl<'a> Transaction<'a> {
     /// [`Self::put_stamped`]: the commit writes nothing there. Returns
     /// whether something was staged.
     pub fn unstage_stamped(&mut self, part: Partition, prefix: &[u8]) -> bool {
-        self.stamped.remove(&(part, prefix.to_vec())).is_some()
+        let len = self.stamped.len();
+        let Some(old) = self.stamped.remove(&(part, prefix.to_vec())) else {
+            return false;
+        };
+        self.room.stamped.remove::<StagedKey, Vec<u8>>(len);
+        let held = old.capacity();
+        // Freed before its room is anyone else's.
+        drop(old);
+        // One an earlier statement staged leaves its key not rewritten: the
+        // next write there replaces nothing.
+        if self
+            .earlier
+            .as_ref()
+            .is_none_or(|earlier| earlier.rewritten.holds(Staged::Stamped, part, prefix))
+        {
+            self.give_back(stamped_key(prefix) + held);
+        }
+        true
     }
 
     /// MVCC-aware delete: buffers a tombstone for atomic flush. Legacy mode
     /// deletes straight from the engine.
     pub fn delete(&mut self, part: Partition, key: &[u8]) -> StorageResult<()> {
         if self.oracle.is_some() {
-            self.admit_staged(STAGED_WRITE + key.len())?;
-            self.buffer_write(part, key, None);
+            let admitted = self.admit_write(Staged::Write, part, key, key.len())?;
+            self.stage_write(admitted, None);
             Ok(())
         } else {
             self.engine.delete(part, key)
@@ -2048,23 +2497,33 @@ impl<'a> Transaction<'a> {
     /// before the commit: a condition on the final state, which a check at
     /// each intermediate write would refuse wrongly. Kept across the
     /// statements of an interactive transaction. A key recorded twice is
-    /// recorded twice: the bulk write path pays a push, not a search.
+    /// recorded twice: the bulk write path pays a push, not a search. A key
+    /// the budget refuses fails the statement and the commit.
     pub fn note_post_state_check(&mut self, key: &[u8]) {
+        let bytes = growth_of(&self.post_state_checks) + key.len();
+        if self.admit_staged(bytes).is_err() {
+            return;
+        }
+        if self.write_budget.is_some() {
+            let freed = grow_full(&mut self.post_state_checks, &mut self.room.check_slots);
+            self.give_back(freed);
+        }
         self.post_state_checks.push(key.to_vec());
     }
 
-    /// The node keys the check before the commit has to look at, taken by it:
-    /// those recorded by [`Self::note_post_state_check`], as often as each was
-    /// recorded. Once the rules in force where it writes changed since the
-    /// last taking, every node row this attempt leaves joins them, since a
-    /// rule the writer did not know of recorded nothing, and what the check
-    /// before settled ([`Self::settle_rule`]) is dropped. The keys joined are
-    /// paid for as one set until the next taking or the transaction's end;
-    /// the caller drops them before either.
+    /// The node keys the check before the commit has to look at, taken by it,
+    /// in key order and each once: those recorded by
+    /// [`Self::note_post_state_check`]. Once the rules in force where it
+    /// writes changed since the last taking, every node row this attempt
+    /// leaves joins them, since a rule the writer did not know of recorded
+    /// nothing, and what the check before settled ([`Self::settle_rule`]) is
+    /// dropped. The keys joined are paid for as one set until the next taking
+    /// or the transaction's end; the caller drops them before either.
     ///
     /// # Errors
     ///
-    /// The budget's refusal of those keys: nothing was taken.
+    /// The budget's refusal of those keys, or its stop while they are put in
+    /// order: nothing was taken.
     pub fn take_post_state_checks(
         &mut self,
     ) -> Result<Vec<Vec<u8>>, coordinode_core::budget::BudgetStop> {
@@ -2077,7 +2536,11 @@ impl<'a> Transaction<'a> {
             self.judging_charge = None;
             self.note_written_node_rows()?;
         }
+        // Stopped below, the keys joined stay recorded with their charge, and
+        // the next taking finds them there.
         self.judged_under = rules;
+        order_each_once(&mut self.post_state_checks, self.write_budget.as_deref())?;
+        self.room.check_slots = 0;
         Ok(std::mem::take(&mut self.post_state_checks))
     }
 
@@ -2119,7 +2582,7 @@ impl<'a> Transaction<'a> {
     /// The key of every node row this attempt leaves: a node's record or a
     /// version of a temporal one; the timeline's own records are none. A key
     /// changed by several deltas comes once for each.
-    fn written_node_rows(&self) -> impl Iterator<Item = &Vec<u8>> {
+    fn written_node_rows(&self) -> impl Iterator<Item = &[u8]> {
         [Partition::Node, Partition::NodeHistory]
             .into_iter()
             .flat_map(move |part| {
@@ -2129,26 +2592,35 @@ impl<'a> Transaction<'a> {
                     .filter(move |((_, key), value)| {
                         value.is_some() && Partition::of_node_row(key) == part
                     })
-                    .map(|((_, key), _)| key)
+                    .map(|((_, key), _)| key.as_slice())
             })
             .chain(self.merge_node_deltas.iter().map(|(key, _)| key))
     }
 
     /// Add every node row this attempt leaves to the keys recorded for the
-    /// check before the commit, each key once, paid for before it is copied.
+    /// check before the commit, paid for before they are copied.
     fn note_written_node_rows(&mut self) -> Result<(), coordinode_core::budget::BudgetStop> {
         let (rows, bytes) = self
             .written_node_rows()
             .fold((0, 0), |(rows, bytes), key| (rows + 1, bytes + key.len()));
-        // The vector grown to fit them is a new one beside the keys it takes
-        // over.
-        let slots = (self.post_state_checks.len() + rows) * core::mem::size_of::<Vec<u8>>();
+        // Without places left for them the vector becomes a new one, beside the
+        // one its keys are moved from until they are.
+        let count = self.post_state_checks.len() + rows;
+        let moves = count > self.post_state_checks.capacity();
+        let slots = if moves {
+            count * core::mem::size_of::<Vec<u8>>()
+        } else {
+            0
+        };
         self.charge_judging(slots + bytes)?;
         let mut keys = std::mem::take(&mut self.post_state_checks);
-        keys.reserve_exact(rows);
-        keys.extend(self.written_node_rows().cloned());
-        keys.sort_unstable();
-        keys.dedup();
+        if moves {
+            keys.reserve_exact(rows);
+            // The places the keys were moved from are free.
+            let freed = std::mem::take(&mut self.room.check_slots);
+            self.give_back(freed * core::mem::size_of::<Vec<u8>>());
+        }
+        keys.extend(self.written_node_rows().map(<[u8]>::to_vec));
         self.post_state_checks = keys;
         Ok(())
     }
@@ -2231,19 +2703,28 @@ impl<'a> Transaction<'a> {
         if self.effects.nodes.contains_key(key) {
             return Ok(());
         }
-        let staged = self
-            .write_buffer
-            .contains_key(&(Partition::of_node_row(key), key.to_vec()));
-        let labels = match stored {
-            Some(labels) if !staged => labels.to_vec(),
-            _ => self.labels_before(key)?,
-        };
-        let held =
-            key.len() + labels.len() * size_of::<coordinode_core::schema::label_id::LabelId>();
-        if self.admit_staged(STAGED_WRITE + held).is_err() {
+        let bases = self.effects.nodes.len();
+        let growth = self.room.node_bases.growth::<Vec<u8>, LabelIds>(bases);
+        if self.admit_staged(growth + key.len()).is_err() {
             return Ok(());
         }
-        self.effects.nodes.insert(key.to_vec(), labels);
+        let row = (Partition::of_node_row(key), key.to_vec());
+        let labels = match stored {
+            Some(labels) if !self.write_buffer.contains_key(&row) => {
+                let paid = self.admit_staged(size_of_val(labels));
+                Ok(paid.is_ok().then(|| labels.to_vec()))
+            }
+            _ => self.labels_before(key),
+        };
+        let labels = match labels {
+            Ok(Some(labels)) => labels,
+            none => {
+                self.give_back(growth + key.len());
+                return none.map(|_| ());
+            }
+        };
+        self.effects.nodes.insert(row.1, labels);
+        self.room.node_bases.add(growth);
         Ok(())
     }
 
@@ -2258,12 +2739,16 @@ impl<'a> Transaction<'a> {
     /// forward adjacency removal of the attempt names it: a whole adjacency
     /// list removed with its node.
     pub fn note_removed_edge(&mut self, key: &[u8]) {
-        if self.effects.removed_edges.contains(key)
-            || self.admit_staged(STAGED_WRITE + key.len()).is_err()
-        {
+        if self.effects.removed_edges.contains(key) {
+            return;
+        }
+        let removed = self.effects.removed_edges.len();
+        let growth = self.room.removed_edges.growth::<Vec<u8>, ()>(removed);
+        if self.admit_staged(growth + key.len()).is_err() {
             return;
         }
         self.effects.removed_edges.insert(key.to_vec());
+        self.room.removed_edges.add(growth);
     }
 
     /// Record what type label `label` implies, transitively (`implies`, its
@@ -2283,14 +2768,21 @@ impl<'a> Transaction<'a> {
         if self.implication_noted(label) {
             return;
         }
-        let held = (1 + implies.len()) * size_of::<coordinode_core::schema::label_id::LabelId>();
-        if self.admit_staged(STAGED_WRITE + held).is_err() {
+        let held = size_of_val(implies);
+        let growth = self
+            .room
+            .implications
+            .growth::<coordinode_core::schema::label_id::LabelId, LabelIds>(
+                self.effects.implications.len(),
+            );
+        if self.admit_staged(growth + held).is_err() {
             return;
         }
         let mut implies = implies.to_vec();
         implies.sort_unstable();
         implies.dedup();
         self.effects.implications.insert(label, implies);
+        self.room.implications.add(growth);
     }
 
     /// Whether what `label` implies is recorded already: a writer need not
@@ -2314,25 +2806,30 @@ impl<'a> Transaction<'a> {
     }
 
     /// The labels node `key` stored at this transaction's snapshot, none for
-    /// a record that did not exist.
-    fn labels_before(
-        &self,
-        key: &[u8],
-    ) -> StorageResult<Vec<coordinode_core::schema::label_id::LabelId>> {
-        let decode = |bytes: Option<&[u8]>| {
-            // A copy of a temporal node's state is no node record.
-            bytes
-                .filter(|b| !coordinode_core::graph::node_history::is_node_copy(b))
-                .map_or(Ok(Vec::new()), |bytes| {
-                    coordinode_core::graph::node::NodeRecord::labels_from_msgpack(bytes).map_err(
-                        |e| StorageError::Serialization(format!("node record labels: {e}")),
-                    )
-                })
-        };
+    /// a record that did not exist. Paid for as staged before they are made;
+    /// `None` when the budget refuses them.
+    fn labels_before(&mut self, key: &[u8]) -> StorageResult<Option<LabelIds>> {
+        use coordinode_core::graph::node::NodeRecord;
+        let (engine, snapshot) = (self.engine, self.snapshot);
         let part = Partition::of_node_row(key);
-        match self.snapshot {
-            Some(snap) => self.engine.with_snapshot_value(&snap, part, key, decode)?,
-            None => decode(self.engine.get(part, key)?.as_deref()),
+        let mut decode = |bytes: Option<&[u8]>| {
+            let undecodable = |e| StorageError::Serialization(format!("node record labels: {e}"));
+            // A copy of a temporal node's state is no node record.
+            let record = bytes.filter(|b| !coordinode_core::graph::node_history::is_node_copy(b));
+            let Some(record) = record else {
+                return Ok(Some(Vec::new()));
+            };
+            let len = NodeRecord::labels_len_from_msgpack(record).map_err(undecodable)?;
+            let bytes = len * size_of::<coordinode_core::schema::label_id::LabelId>();
+            if self.admit_staged(bytes).is_err() {
+                return Ok(None);
+            }
+            let labels = NodeRecord::labels_from_msgpack(record).map_err(undecodable)?;
+            Ok(Some(labels))
+        };
+        match snapshot {
+            Some(snap) => engine.with_snapshot_value(&snap, part, key, decode)?,
+            None => decode(engine.get(part, key)?.as_deref()),
         }
     }
 
@@ -2345,29 +2842,7 @@ impl<'a> Transaction<'a> {
         self.read_with(part, key, |v| v.map(<[u8]>::to_vec))
     }
 
-    /// Batch counterpart of [`Self::read_untracked`]: resolve many keys at once,
-    /// returning a value (or `None`) per input key in order. Keys already in the
-    /// write buffer are served from it (read-your-own-writes); the rest are
-    /// fetched with a single batched engine `multi_get` (snapshot-pinned when
-    /// the transaction holds an MVCC snapshot). No OCC read-set tracking — the
-    /// "untracked" contract matches the single-key form. Used by store-layer
-    /// batch reads (e.g. materializing many node records behind an index or
-    /// vector-search result set) to avoid a per-key lookup loop.
-    pub fn multi_read_untracked(
-        &self,
-        part: Partition,
-        keys: &[&[u8]],
-    ) -> StorageResult<Vec<Option<Vec<u8>>>> {
-        let mut out: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
-        self.multi_read_untracked_each(part, keys, None, |slot, value| {
-            out[slot] = value.map(<[u8]>::to_vec);
-            Ok::<(), StorageError>(())
-        })?;
-        Ok(out)
-    }
-
-    /// [`Self::multi_read_untracked_each`] for a reader that takes no
-    /// revisions.
+    /// [`Self::multi_read_records_each`] for a reader that takes no revisions.
     ///
     /// # Errors
     ///
@@ -2386,10 +2861,10 @@ impl<'a> Transaction<'a> {
         })
     }
 
-    /// [`Self::multi_read_untracked`] handing each key's value to `each`
-    /// where it is held instead of copying it out: `each` gets the key's
-    /// index and its value or `None`, once per key, in no promised order.
-    /// A key this transaction wrote is answered from its write buffer (a
+    /// Batch counterpart of [`Self::read_untracked`], not tracked either: each
+    /// key's value is handed to `each` where it is held, never copied: `each`
+    /// gets the key's index and its value or `None`, once per key, in the
+    /// order of `keys`. A key this transaction wrote is answered from its write buffer (a
     /// delete there is `None`), the others with one batched read through the
     /// transaction's snapshot, or the latest state without one. A reader
     /// holding to a memory budget charges a value before it copies or decodes
@@ -2411,69 +2886,83 @@ impl<'a> Transaction<'a> {
         budget: Option<&coordinode_core::budget::QueryBudget>,
         mut each: impl FnMut(usize, Option<(&[u8], S)>) -> Result<(), E>,
     ) -> Result<(), E> {
-        // The write buffer is probed with one key buffer as long as the
-        // longest key, reused for every key.
-        let probe_len = if self.write_buffer.is_empty() {
-            0
-        } else {
-            keys.iter().map(|key| key.len()).max().unwrap_or(0)
-        };
+        // Nothing to tell the keys apart by: they are read as they are given.
+        if self.write_buffer.is_empty() && !keys.is_empty() {
+            return self.stored_multi_get_each(part, keys, budget, each);
+        }
         let _lists = crate::engine::core::reserve_slots(
             budget,
             keys.len(),
             core::mem::size_of::<usize>() + core::mem::size_of::<&[u8]>(),
         )?;
-        let _probe = crate::engine::core::reserve_slots(budget, probe_len, 1)?;
         // Room for exactly the keys.
         let mut miss_idx: Vec<usize> = Vec::with_capacity(keys.len());
         let mut miss_keys: Vec<&[u8]> = Vec::with_capacity(keys.len());
 
-        let mut probe = (part, Vec::with_capacity(probe_len));
         for (i, key) in keys.iter().enumerate() {
-            if probe_len > 0 {
-                probe.1.clear();
-                probe.1.extend_from_slice(key);
-                if self.write_buffer.contains_key(&probe) {
-                    continue;
-                }
+            if written_at(&self.write_buffer, part, key).is_some() {
+                continue;
             }
             miss_idx.push(i);
             miss_keys.push(key);
         }
 
+        // The read charges all it takes before it hands its first value over,
+        // so nothing `each` holds can crowd it out; the own writes standing
+        // before a stored key are handed over with it.
+        let mut next = 0;
         if !miss_keys.is_empty() {
-            let mut read = |n: usize, value: Option<crate::engine::core::StoredValue<'_>>| {
-                let record = value.map(|value| {
-                    let revision = S::keep(|| self.told_revision(value.revision()));
-                    (value.as_bytes(), revision)
-                });
-                each(miss_idx[n], record)
-            };
-            match self.snapshot {
-                Some(snap) => self
-                    .engine
-                    .snapshot_multi_get_each(&snap, part, &miss_keys, budget, &mut read),
-                None => self
-                    .engine
-                    .multi_get_each(part, &miss_keys, budget, &mut read),
-            }?;
+            self.stored_multi_get_each(part, &miss_keys, budget, |n, record| {
+                let slot = miss_idx[n];
+                self.own_writes_of(part, keys, next..slot, &mut each)?;
+                next = slot + 1;
+                each(slot, record)
+            })?;
         }
 
-        // Own writes last: the read above charged all it takes before `each`
-        // was first called, so nothing `each` holds can crowd it out.
-        if miss_idx.len() == keys.len() {
-            return Ok(());
+        self.own_writes_of(part, keys, next..keys.len(), &mut each)
+    }
+
+    /// One batched read of what is stored under `keys`, through the
+    /// transaction's snapshot or of the latest state without one.
+    fn stored_multi_get_each<
+        S: KeepRevision,
+        E: From<StorageError> + From<coordinode_core::budget::BudgetStop>,
+    >(
+        &self,
+        part: Partition,
+        keys: &[&[u8]],
+        budget: Option<&coordinode_core::budget::QueryBudget>,
+        mut each: impl FnMut(usize, Option<(&[u8], S)>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let read = |slot: usize, value: Option<crate::engine::core::StoredValue<'_>>| {
+            let record = value.map(|value| {
+                let revision = S::keep(|| self.told_revision(value.revision()));
+                (value.as_bytes(), revision)
+            });
+            each(slot, record)
+        };
+        match self.snapshot {
+            Some(snap) => self
+                .engine
+                .snapshot_multi_get_each(&snap, part, keys, budget, read),
+            None => self.engine.multi_get_each(part, keys, budget, read),
         }
-        let mut stored = miss_idx.iter().copied().peekable();
-        for (i, key) in keys.iter().enumerate() {
-            if stored.next_if_eq(&i).is_some() {
-                continue;
-            }
-            probe.1.clear();
-            probe.1.extend_from_slice(key);
-            if let Some(buffered) = self.write_buffer.get(&probe) {
+    }
+
+    /// Hand the buffered writes of `keys[at]` in `part`, each of which has
+    /// one, to `each` in their order.
+    fn own_writes_of<S: KeepRevision, E>(
+        &self,
+        part: Partition,
+        keys: &[&[u8]],
+        at: core::ops::Range<usize>,
+        each: &mut impl FnMut(usize, Option<(&[u8], S)>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for slot in at {
+            if let Some(buffered) = written_at(&self.write_buffer, part, keys[slot]) {
                 let unknown = S::keep(|| crate::engine::UNKNOWN_REVISION);
-                each(i, buffered.as_deref().map(|value| (value, unknown)))?;
+                each(slot, buffered.as_deref().map(|value| (value, unknown)))?;
             }
         }
         Ok(())
@@ -2552,12 +3041,7 @@ impl<'a> Transaction<'a> {
     /// OCC tracking). `Some(&Some(v))` = buffered put, `Some(&None)` =
     /// buffered tombstone, `None` = not buffered.
     pub fn buffered(&self, part: Partition, key: &[u8]) -> Option<&Option<Vec<u8>>> {
-        // The probe key is an owned copy; a statement that wrote nothing
-        // answers without making one.
-        if self.write_buffer.is_empty() {
-            return None;
-        }
-        self.write_buffer.get(&(part, key.to_vec()))
+        written_at(&self.write_buffer, part, key)
     }
 
     /// Borrow the buffered writes (for the commit path's read-only scan +
@@ -2573,12 +3057,7 @@ impl<'a> Transaction<'a> {
         part: Partition,
         prefix: &'s [u8],
     ) -> impl Iterator<Item = (&'s [u8], Option<&'s [u8]>)> + 's {
-        // The range bound is an owned copy of the prefix; an empty buffer
-        // has no range to find and makes none.
-        let start = (!self.write_buffer.is_empty()).then(|| (part, prefix.to_vec()));
-        start
-            .into_iter()
-            .flat_map(move |start| self.write_buffer.range(start..))
+        written_from(&self.write_buffer, part, prefix)
             .take_while(move |((p, k), _)| *p == part && k.starts_with(prefix))
             .map(|((_, k), v)| (k.as_slice(), v.as_deref()))
     }
@@ -2591,8 +3070,7 @@ impl<'a> Transaction<'a> {
         start: &'s [u8],
         end: &'s [u8],
     ) -> impl Iterator<Item = (&'s [u8], Option<&'s [u8]>)> + 's {
-        self.write_buffer
-            .range((part, start.to_vec())..)
+        written_from(&self.write_buffer, part, start)
             .take_while(move |((p, k), _)| *p == part && k.as_slice() < end)
             .map(|((_, k), v)| (k.as_slice(), v.as_deref()))
     }
@@ -2667,27 +3145,13 @@ impl<'a> Transaction<'a> {
     /// Buffer an adjacency add, after everything staged before it. Not
     /// OCC-tracked.
     pub fn merge_adj_add(&mut self, adj_key: &[u8], uid: u64) {
-        // A refused write is recorded and fails the statement and the commit.
-        if self.admit_staged(STAGED_ADJ + adj_key.len()).is_err() {
-            return;
-        }
-        if let Some(held) = &mut self.held_bytes {
-            *held += adj_key.len() + ADJ_OPERAND;
-        }
-        self.merge_adj_ops.push((adj_key.to_vec(), AdjOp::Add(uid)));
+        self.stage_adj_op(adj_key, AdjOp::Add(uid));
     }
 
     /// Buffer an adjacency remove, after everything staged before it. Not
     /// OCC-tracked.
     pub fn merge_adj_remove(&mut self, adj_key: &[u8], uid: u64) {
-        if self.admit_staged(STAGED_ADJ + adj_key.len()).is_err() {
-            return;
-        }
-        if let Some(held) = &mut self.held_bytes {
-            *held += adj_key.len() + ADJ_OPERAND;
-        }
-        self.merge_adj_ops
-            .push((adj_key.to_vec(), AdjOp::Remove(uid)));
+        self.stage_adj_op(adj_key, AdjOp::Remove(uid));
     }
 
     /// Decide every stated condition against authoritative state and this
@@ -2699,7 +3163,7 @@ impl<'a> Transaction<'a> {
     ///
     /// The claims [`decided_before_admission`] are left to
     /// [`Self::decide_uncovered_uniques`].
-    fn evaluate_claims(&self) -> Result<(), CommitError> {
+    fn evaluate_claims(&self, kept_counts: &CountChanges) -> Result<(), CommitError> {
         use crate::engine::claims::evaluate::{Evaluation, Verdict};
 
         #[cfg(any(test, feature = "test-faults"))]
@@ -2723,7 +3187,7 @@ impl<'a> Transaction<'a> {
             Evaluation::new(self.engine, &self.merge_adj_ops, &self.write_buffer, view)
                 .with_unseen_from(unseen_from)
                 .with_node_deltas(&self.merge_node_deltas)
-                .with_kept_counts(&self.kept_counts)
+                .with_kept_counts(kept_counts)
                 .with_claims(&self.claims)
                 .with_budget(self.write_budget.as_deref());
         for claim in self
@@ -2732,10 +3196,7 @@ impl<'a> Transaction<'a> {
             .iter()
             .filter(|claim| !decided_before_admission(claim))
         {
-            let verdict = evaluation.decide(claim).map_err(|error| match error {
-                StorageError::Budget(stop) => CommitError::Budget(stop),
-                error => error.into(),
-            })?;
+            let verdict = evaluation.decide(claim)?;
             match verdict {
                 Verdict::Holds => {}
                 Verdict::Broken => {
@@ -2834,65 +3295,86 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
+    /// The first claim of a unique value this attempt takes that another owner
+    /// contests, and that owner: one holding the value, by its entry as it
+    /// stands committed now, at an instant this attempt's own owner does as
+    /// the attempt leaves it. An owner `counts` turns down is passed over.
+    /// `None` when no contest is shown, as once the attempt's writes were
+    /// handed over: what it held then is not known here any more. What is
+    /// read is paid from `budget`.
+    ///
+    /// # Errors
+    ///
+    /// A storage failure, or the refusal of the budget.
+    pub fn contested_unique(
+        &self,
+        budget: &coordinode_core::budget::QueryBudget,
+        mut counts: impl FnMut(&Claim, coordinode_core::index::derive::EntryOwner) -> bool,
+    ) -> StorageResult<Option<(&Claim, coordinode_core::index::derive::EntryOwner)>> {
+        use crate::engine::claims::evaluate::{Staged, contesting_owner};
+        use coordinode_core::txn::invariant::{ClaimPredicate, ClaimScope};
+        for claim in self.claims.claims() {
+            let (
+                ClaimScope::UniqueValue { generation, tuple },
+                ClaimPredicate::UniqueHolder { node, timeline, .. },
+            ) = (&claim.scope, &claim.predicate)
+            else {
+                continue;
+            };
+            let owner = contesting_owner(
+                self.engine,
+                (*generation, tuple),
+                (*node, timeline.as_ref()),
+                Staged {
+                    points: &self.write_buffer,
+                    deltas: Some(&self.merge_node_deltas),
+                },
+                budget,
+                |owner| counts(claim, owner),
+            )?;
+            if let Some(owner) = owner {
+                return Ok(Some((claim, owner)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Decide the unique values this attempt takes in indexes still being
     /// built, one read of the uncovered nodes per index generation for all
     /// of its values together, so the read limit bounds what the commit
     /// reads rather than what each value does.
     fn decide_uncovered_uniques(&self) -> Result<(), CommitError> {
-        use crate::engine::claims::evaluate::{Verdict, WantedValues, uncovered_holders};
-        use coordinode_core::txn::invariant::{ClaimPredicate, ClaimScope, UncoveredSource};
+        use crate::engine::claims::evaluate::{
+            Staged, Verdict, uncovered_holders, wanted_by_generation,
+        };
 
-        // generation -> (the source with the least coverage, values wanted)
-        let mut groups: rustc_hash::FxHashMap<
-            coordinode_core::index::identity::GenerationId,
-            (
-                UncoveredSource,
-                Option<coordinode_core::txn::invariant::OwnerTimeline>,
-                WantedValues<'_>,
-            ),
-        > = rustc_hash::FxHashMap::default();
-        for claim in self.claims.claims() {
-            let (
-                ClaimScope::UniqueValue { generation, tuple },
-                ClaimPredicate::UniqueHolder {
-                    node,
-                    uncovered: Some(source),
-                    timeline,
-                },
-            ) = (&claim.scope, &claim.predicate)
-            else {
-                continue;
-            };
-            let (group, _, wanted) = groups
-                .entry(*generation)
-                .or_insert_with(|| ((**source).clone(), *timeline, WantedValues::default()));
-            // Coverage only grows, so the oldest cursor stated is a bound
-            // that holds for every claim of the group (no cursor sorts first).
-            if source.covered_through < group.covered_through {
-                group.covered_through = source.covered_through.clone();
+        let unlimited;
+        let budget = match self.write_budget.as_deref() {
+            Some(budget) => budget,
+            None => {
+                unlimited = coordinode_core::budget::QueryBudget::new(u64::MAX);
+                &unlimited
             }
-            wanted.insert(tuple.as_slice(), *node);
-        }
-        for (generation, (source, timeline, wanted)) in &groups {
-            match uncovered_holders(
-                self.engine,
-                wanted,
-                (source, timeline.as_ref()),
-                &self.write_buffer,
-                &self.merge_node_deltas,
-            )? {
+        };
+        let mut held = budget.empty_charge();
+        let groups =
+            wanted_by_generation(self.claims.claims(), &mut held).map_err(CommitError::Budget)?;
+        let staged = Staged {
+            points: &self.write_buffer,
+            deltas: Some(&self.merge_node_deltas),
+        };
+        for (generation, (source, timeline, wanted)) in groups {
+            let known = (source, timeline.as_ref());
+            match uncovered_holders(self.engine, wanted, known, staged, budget)? {
                 Verdict::HeldBy { holder, values } => {
                     return Err(CommitError::UniqueValueHeld {
-                        generation: *generation,
+                        generation,
                         values,
                         holder,
                     });
                 }
                 Verdict::OverLimit { limit } => {
-                    return Err(CommitError::UniquenessUnresolved {
-                        generation: *generation,
-                        limit,
-                    });
+                    return Err(CommitError::UniquenessUnresolved { generation, limit });
                 }
                 Verdict::Holds => {}
                 // Not a verdict this read gives; not a pass either.
@@ -2938,23 +3420,49 @@ impl<'a> Transaction<'a> {
     /// Record that this attempt read `label`'s schema at `revision` (`0` when
     /// the label has none). If the attempt writes, its commit depends on that
     /// schema still being the one in force; if it only reads, on nothing.
+    /// Without room for it in the statement's budget the commit is refused.
     pub fn note_label_schema_read(&mut self, label: &str, revision: u64) {
-        self.schema_reads.insert(Claim::new(
-            self.label_schema_scope(label),
+        self.note_schema_claim(
+            label,
             coordinode_core::txn::invariant::ClaimPredicate::SchemaRead { revision },
-            self.schema_generation,
-        ));
+        );
+    }
+
+    /// Hold the claim `predicate` on `label`'s schema, once: charged as a
+    /// staged write is before the name is copied into it, and a refusal of
+    /// that refuses the commit, which would not know what it depends on.
+    fn note_schema_claim(
+        &mut self,
+        label: &str,
+        predicate: coordinode_core::txn::invariant::ClaimPredicate,
+    ) {
+        let generation = self.schema_generation;
+        let namespace = self.engine.namespace();
+        let held = self
+            .schema_reads
+            .holds_label_schema(namespace, label, &predicate, generation);
+        if held {
+            return;
+        }
+        let more = self.schema_reads.more_to_fit_one();
+        let room = self.schema_reads.room_for(more.max(1));
+        if self.admit_staged(room + label.len()).is_err() {
+            return;
+        }
+        self.schema_reads.reserve(more);
+        let scope = self.label_schema_scope(label);
+        self.schema_reads
+            .insert(Claim::new(scope, predicate, generation));
     }
 
     /// Record that the schema of `label` this attempt read at `revision`
     /// carries a candidate being proved. If the attempt writes, every node
     /// it writes under the label must satisfy the candidate too.
     pub fn note_label_candidate_read(&mut self, label: &str, revision: u64) {
-        self.schema_reads.insert(Claim::new(
-            self.label_schema_scope(label),
+        self.note_schema_claim(
+            label,
             coordinode_core::txn::invariant::ClaimPredicate::CandidateAdmits { revision },
-            self.schema_generation,
-        ));
+        );
     }
 
     /// The claim scope of `label`'s schema in the namespace this attempt
@@ -2998,18 +3506,69 @@ impl<'a> Transaction<'a> {
     /// from the staged writes, so every writer of a relationship states it
     /// and no reader does. A definition the attempt publishes itself is the
     /// one its writes are held to.
-    fn written_definitions(&self, written: &[Cow<'_, str>]) -> Vec<Claim> {
-        written
-            .iter()
-            .filter(|edge_type| !self.publishes_definition(edge_type))
-            .map(|edge_type| {
-                Claim::new(
-                    self.edge_type_schema_scope(edge_type),
+    /// `budget` pays for the claims before they are made.
+    fn written_definitions<'b>(
+        &self,
+        written: &[TouchedType<'_>],
+        budget: Option<&'b coordinode_core::budget::QueryBudget>,
+    ) -> Result<WrittenUnder<'b>, coordinode_core::budget::BudgetStop> {
+        let names: usize = written.iter().map(|edge_type| edge_type.name.len()).sum();
+        let places = written.len() * size_of::<Claim>();
+        // The size of memory about to exist fits in u64.
+        let paid = budget
+            .map(|budget| budget.reserve((places + names) as u64))
+            .transpose()?;
+        let mut claims = Vec::with_capacity(written.len());
+        for TouchedType { name, .. } in written {
+            if !self.publishes_definition(name) {
+                claims.push(Claim::new(
+                    self.edge_type_schema_scope(name),
                     coordinode_core::txn::invariant::ClaimPredicate::WrittenUnderDefinition,
                     self.schema_generation,
-                )
-            })
-            .collect()
+                ));
+            }
+        }
+        Ok(WrittenUnder {
+            claims,
+            places,
+            names,
+            paid,
+        })
+    }
+
+    /// State what the staged relationships rest on: the claims of `counts`
+    /// and those of `under`. Each is paid for with the names it owns, as long
+    /// as this attempt's set holds it; what is returned pays for the copy the
+    /// table of attempts in flight takes of them.
+    fn state_written<'b>(
+        &mut self,
+        counts: &crate::engine::cardinality::CommitCounts<'_>,
+        under: WrittenUnder<'b>,
+        budget: Option<&'b coordinode_core::budget::QueryBudget>,
+    ) -> Result<
+        Option<coordinode_core::budget::MemoryCharge<'b>>,
+        coordinode_core::budget::BudgetStop,
+    > {
+        let (counted, counted_names) = counts.claims_room();
+        let stated = counted + under.claims.len();
+        if stated == 0 {
+            return Ok(None);
+        }
+        self.reserve_claims(stated)?;
+        self.admit_staged(counted_names)?;
+        let copy = ClaimSet::new().room_for(stated) + counted_names + under.names;
+        let in_flight = budget
+            .map(|budget| budget.reserve(copy as u64))
+            .transpose()?;
+        for claim in counts.claims(self.schema_generation).chain(under.claims) {
+            self.claims.insert(claim);
+        }
+        if let Some(mut paid) = under.paid {
+            // The list is gone, the names are the set's.
+            paid.shrink(under.places as u64);
+            paid.keep_until_query_ends();
+        }
+        Ok(in_flight)
     }
 
     /// Hold the relationships this attempt writes of the types `written` to
@@ -3022,31 +3581,25 @@ impl<'a> Transaction<'a> {
     /// is concluded: [`Self::written_definitions`] refuses that attempt.
     fn hold_to_definitions<'b>(
         &self,
-        written: &[Cow<'_, str>],
+        written: &[TouchedType<'_>],
         budget: Option<&'b coordinode_core::budget::QueryBudget>,
     ) -> Result<crate::engine::claims::evaluate::edge_type::RestsOn<'b>, CommitError> {
         use crate::engine::claims::evaluate::{Verdict, edge_type as judge};
 
-        let stopped = |error| match error {
-            StorageError::Budget(stop) => CommitError::Budget(stop),
-            error => error.into(),
-        };
         let found = judge::judge_written(
             self.engine,
             written,
             &self.merge_adj_ops,
             &self.write_buffer,
             budget,
-        )
-        .map_err(stopped)?;
+        )?;
         for (edge_type, reason) in found.broken {
             let unseen_from = self
                 .validate_from
                 .or(self.snapshot)
                 .unwrap_or_else(|| self.engine.view_snapshot());
             let superseded = !self.publishes_definition(edge_type)
-                && judge::unchanged_since(self.engine, edge_type, unseen_from).map_err(stopped)?
-                    == Verdict::Broken;
+                && judge::unchanged_since(self.engine, edge_type, unseen_from)? == Verdict::Broken;
             if !superseded {
                 return Err(CommitError::RelationshipViolation {
                     edge_type: edge_type.to_owned(),
@@ -3195,13 +3748,13 @@ impl<'a> Transaction<'a> {
                     .iter()
                     .find(|accepted| accepted.condition == at)
                     .and_then(|accepted| accepted.rebase.as_ref())
-                && let Some((standing, condition)) = engine.get_conditioned(*part, key)?
-                && condition == standing_at
                 && let Some(Some(staged)) = write_buffer.get_mut(&(*part, key.clone()))
-                && let Some(rebased) = rebase(&standing, staged)?
+                && engine.read_conditioned(*part, key, |found| match found {
+                    Some((standing, at)) if at == standing_at => rebase(standing, staged),
+                    _ => Ok(false),
+                })??
             {
                 // Written now over the value standing there, at its condition.
-                *staged = rebased;
                 *expected = current;
                 continue;
             }
@@ -3423,7 +3976,7 @@ impl<'a> Transaction<'a> {
     /// that can stand on one kind of later write of the record: when this
     /// condition no longer holds at the commit, `rebase` is asked, once the
     /// commit holds the key, to rewrite this attempt's staged value over the
-    /// value standing there; `None` from it refuses the commit as the moved
+    /// value standing there; `false` from it refuses the commit as the moved
     /// condition would. Only this condition is rebased: another condition on
     /// the same record keeps its own check. A transaction straight on the
     /// engine decides the condition at once and rebases nothing.
@@ -3612,8 +4165,8 @@ impl<'a> Transaction<'a> {
     ///
     /// # Errors
     ///
-    /// A stored posting, entry or definition does not decode, or a read
-    /// fails.
+    /// A stored posting, entry or definition does not decode, a read fails,
+    /// or the budget this attempt's writes are charged to does not cover it.
     pub fn incident_count(
         &self,
         node: coordinode_core::graph::node::NodeId,
@@ -3627,26 +4180,37 @@ impl<'a> Transaction<'a> {
             direction,
             &self.merge_adj_ops,
             &self.write_buffer,
+            self.write_budget.as_deref(),
         )
     }
 
     /// Replay this transaction's own staged adjacency operands onto `plist`,
     /// in the order they were staged, so a read sees its own writes the way
-    /// the commit will apply them.
-    pub fn apply_staged_adj(&self, adj_key: &[u8], plist: &mut PostingList) {
+    /// the commit will apply them. `charge` pays for the list where it grows.
+    ///
+    /// # Errors
+    ///
+    /// The budget's refusal.
+    pub fn apply_staged_adj(
+        &self,
+        adj_key: &[u8],
+        plist: &mut PostingList,
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> Result<(), coordinode_core::budget::BudgetStop> {
         for (key, op) in &self.merge_adj_ops {
             if key.as_slice() != adj_key {
                 continue;
             }
             match op {
                 AdjOp::Add(uid) => {
-                    plist.insert(*uid);
+                    plist.insert_charged(*uid, charge)?;
                 }
                 AdjOp::Remove(uid) => {
                     plist.remove(*uid);
                 }
             }
         }
+        Ok(())
     }
 
     /// Buffer a node merge operand (pre-encoded document delta) at `node_key`.
@@ -3659,16 +4223,92 @@ impl<'a> Transaction<'a> {
     /// recorded instead and fails the statement and the commit.
     pub fn push_node_delta(&mut self, node_key: Vec<u8>, operand: Vec<u8>) -> StorageResult<()> {
         self.note_node_basis(&node_key, None)?;
+        let unpaid = operand.capacity();
+        self.stage_node_delta(node_key, operand, unpaid);
+        Ok(())
+    }
+
+    /// Buffer a node merge operand once its key, what the map grows by for it
+    /// and the `unpaid` bytes of its own are paid for. Returns whether they
+    /// were.
+    fn stage_node_delta(&mut self, node_key: Vec<u8>, operand: Vec<u8>, unpaid: usize) -> bool {
+        let growth = match self.write_budget {
+            Some(_) => {
+                let held = self.merge_node_deltas.len();
+                self.room.node_deltas.growth::<Vec<u8>, Vec<u8>>(held)
+            }
+            None => 0,
+        };
         if self
-            .admit_staged(STAGED_DELTA + node_key.capacity() + operand.capacity())
+            .admit_staged(growth + NodeDeltas::key_bytes(&node_key) + unpaid)
             .is_err()
         {
-            return Ok(());
+            return false;
         }
+        self.room.node_deltas.add(growth);
         if let Some(held) = &mut self.held_bytes {
             *held += node_key.len() + operand.len();
         }
-        self.merge_node_deltas.push((node_key, operand));
+        self.merge_node_deltas.push(node_key, operand);
+        true
+    }
+
+    /// Withdraw the node merge operands buffered at `node_key`: a whole
+    /// write of the record that has them already follows.
+    pub fn drop_node_deltas(&mut self, node_key: &[u8]) {
+        let own_from = self.earlier.as_ref().map_or(0, |earlier| earlier.deltas);
+        let (mut staged, mut freed) = (self.merge_node_deltas.len(), 0);
+        let room = &mut self.room.node_deltas;
+        let held = &mut self.held_bytes;
+        self.merge_node_deltas
+            .remove(node_key, |place, bytes, operand_len| {
+                room.remove::<Vec<u8>, Vec<u8>>(staged);
+                staged -= 1;
+                if let Some(held) = held {
+                    *held -= node_key.len() + operand_len;
+                }
+                if place >= own_from {
+                    freed += bytes;
+                }
+            });
+        self.give_back(freed);
+    }
+
+    /// [`Self::push_node_delta`] of an operand `paid` pays for already. On
+    /// the budget that pays for this transaction's writes the operand stays
+    /// paid by that charge from here on, so its memory is never counted
+    /// twice nor, meanwhile, not at all; a charge on another budget, or one
+    /// smaller than the operand, is held until the write is admitted whole.
+    /// What `paid` holds beyond the operand is given back first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::push_node_delta`].
+    pub fn push_paid_node_delta(
+        &mut self,
+        node_key: Vec<u8>,
+        operand: Vec<u8>,
+        paid: coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StorageResult<()> {
+        let budget = self.write_budget.clone();
+        // Dropped before the budget it may be handed over to, and after the
+        // operand it pays for.
+        let (mut paid, operand) = (paid, operand);
+        let held = operand.capacity() as u64;
+        if let Some(rest) = paid.bytes().checked_sub(held) {
+            paid.shrink(rest);
+        }
+        self.note_node_basis(&node_key, None)?;
+        let mut own = budget.as_deref().map(|budget| budget.empty_charge());
+        let handed = own
+            .as_mut()
+            .is_some_and(|own| paid.transfer(held, own).is_ok());
+        let unpaid = if handed { 0 } else { operand.capacity() };
+        if self.stage_node_delta(node_key, operand, unpaid)
+            && let Some(own) = own
+        {
+            own.keep_until_query_ends();
+        }
         Ok(())
     }
 
@@ -3696,16 +4336,22 @@ impl<'a> Transaction<'a> {
                 }
             }
         } else {
+            let slots = self.merge_counter_deltas.capacity();
+            let growth =
+                table_growth::<(Vec<u8>, i64)>(self.merge_counter_deltas.len(), slots) as usize;
             // A refused write is recorded and fails the statement and the
             // commit.
-            if self
-                .admit_staged(STAGED_COUNTER + counter_key.len())
-                .is_err()
-            {
+            if self.admit_staged(growth + counter_key.len()).is_err() {
                 return;
             }
             self.merge_counter_deltas
                 .insert(counter_key.to_vec(), delta);
+            if growth > 0 && self.write_budget.is_some() {
+                let held = self.merge_counter_deltas.capacity();
+                let left = std::mem::replace(&mut self.room.counter_slots, held);
+                let freed = table_bytes::<(Vec<u8>, i64)>(left);
+                self.give_back(freed as usize);
+            }
         }
     }
 
@@ -3777,54 +4423,46 @@ impl<'a> Transaction<'a> {
         &self.merge_adj_ops
     }
 
-    /// Borrow buffered node merge operands (materialisation read + has-pending
-    /// checks).
-    pub fn node_deltas(&self) -> &[(Vec<u8>, Vec<u8>)] {
+    /// The document deltas staged for node records, each still to be applied
+    /// to what its record reads as.
+    pub fn node_deltas(&self) -> &NodeDeltas {
         &self.merge_node_deltas
-    }
-
-    /// Drop the buffered merge operands of the node at `node_key`: its record
-    /// is written with them folded in.
-    pub fn drop_node_deltas(&mut self, node_key: &[u8]) {
-        let held = &mut self.held_bytes;
-        self.merge_node_deltas.retain(|(key, operand)| {
-            let kept = key.as_slice() != node_key;
-            if !kept && let Some(held) = held {
-                *held -= key.len() + operand.len();
-            }
-            kept
-        });
     }
 
     /// Drop any buffered adjacency adds/removes for `adj_key`. Used when a
     /// node-delete cascade tombstones the posting list — pending merge
     /// operands must not resurrect it.
     pub fn drop_adj_merges(&mut self, adj_key: &[u8]) {
-        let held = &mut self.held_bytes;
-        self.merge_adj_ops.retain(|(key, _)| {
-            let kept = key.as_slice() != adj_key;
-            if !kept && let Some(held) = held {
-                *held -= key.len() + ADJ_OPERAND;
-            }
-            kept
+        let staged = self.merge_adj_ops.len();
+        let earlier = self.earlier.as_mut().map(|earlier| &mut earlier.adj_ops);
+        let dropped = withdraw(&mut self.merge_adj_ops, earlier, |(key, _)| {
+            (key == adj_key).then(|| key.capacity())
         });
+        if let Some(held) = &mut self.held_bytes {
+            *held -= (staged - self.merge_adj_ops.len()) * (adj_key.len() + ADJ_OPERAND);
+        }
+        self.give_back(dropped);
     }
 
-    /// Base adjacency point read: reads `Partition::Adj` at the adjacency
-    /// snapshot (AS-OF) if set, else latest. Bypasses the write buffer and OCC
-    /// tracking — adjacency is commutative, so the edge layer overlays buffered
-    /// merge operands (and any buffered point tombstone) on top of this itself.
-    pub fn adj_base_get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+    /// Base adjacency point read: `read` gets the value in `Partition::Adj` at
+    /// the adjacency snapshot (AS-OF) if set, else the latest, in place.
+    /// Bypasses the write buffer and OCC tracking: adjacency is commutative, so
+    /// the edge layer overlays buffered merge operands (and any buffered point
+    /// tombstone) on top of this itself.
+    pub fn with_adj_base<R>(
+        &self,
+        key: &[u8],
+        read: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> StorageResult<R> {
         match self.adj_snapshot {
-            Some(snap) => Ok(self
+            Some(snap) => self
                 .engine
-                .snapshot_get(&snap, Partition::Adj, key)?
-                .map(|b| b.to_vec())),
-            None => Ok(self.engine.get(Partition::Adj, key)?.map(|b| b.to_vec())),
+                .with_snapshot_value(&snap, Partition::Adj, key, read),
+            None => Ok(read(self.engine.get(Partition::Adj, key)?.as_deref())),
         }
     }
 
-    /// Base adjacency prefix scan, snapshot-aware (see [`Self::adj_base_get`]).
+    /// Base adjacency prefix scan, snapshot-aware (see [`Self::with_adj_base`]).
     /// Returns owned `(key, value)` pairs in key order, no buffer overlay.
     pub fn adj_base_prefix_scan(&self, prefix: &[u8]) -> StorageResult<Vec<KvPair>> {
         match self.adj_snapshot {
@@ -3954,26 +4592,31 @@ impl<'a> Transaction<'a> {
         self.fold_node_deltas_into_writes()?;
         // The pairs whose kept counts this commit changes, claimed with the
         // rest so no other count of them is decided beside it.
-        let types =
-            crate::engine::cardinality::touched_types(&self.merge_adj_ops, &self.write_buffer);
-        let counts = crate::engine::cardinality::plan(
+        let budget = self.write_budget.clone();
+        let types = crate::engine::cardinality::touched_types(
+            &self.merge_adj_ops,
+            &self.write_buffer,
+            budget.as_deref(),
+        )?;
+        let mut counts = crate::engine::cardinality::plan(
             self.engine,
             &types,
             &self.merge_adj_ops,
             &self.write_buffer,
+            budget.as_deref(),
         )?;
-        let under = self.written_definitions(&types);
+        let under = self
+            .written_definitions(&types.list, budget.as_deref())
+            .map_err(CommitError::Budget)?;
         // Before the timestamp, as the unique values below: the walk over a
         // large write holds up no snapshot.
-        let budget = self.write_budget.clone();
-        let rests_on = self.hold_to_definitions(&types, budget.as_deref())?;
-        for claim in counts
-            .claims(self.schema_generation)
-            .into_iter()
-            .chain(under)
-        {
-            self.claims.insert(claim);
-        }
+        let rests_on = self.hold_to_definitions(&types.list, budget.as_deref())?;
+        drop(types);
+        // Held to the end of the commit: it pays for the copy of these claims
+        // among the attempts in flight.
+        let _in_flight = self
+            .state_written(&counts, under, budget.as_deref())
+            .map_err(CommitError::Budget)?;
         self.protect_records(rests_on)
             .map_err(CommitError::Budget)?;
         self.state_bound_trends();
@@ -3993,9 +4636,6 @@ impl<'a> Transaction<'a> {
             now.checked_add(wait)
                 .unwrap_or_else(|| now + std::time::Duration::from_secs(u64::from(u32::MAX)))
         });
-        // A statement's commit waits no longer than the statement may.
-        let stop = self.write_budget.clone();
-        let stop = stop.as_deref();
         let AdmittedAttempt {
             mut reservation,
             scope,
@@ -4007,13 +4647,20 @@ impl<'a> Transaction<'a> {
             has_merge_ops,
             counts.is_empty(),
             overlap_until,
-            stop,
+            // A statement's commit waits no longer than the statement may.
+            budget.as_deref(),
         )?;
 
         // The count changes, taken against the pairs as they stand now that
         // no other count of them can land: derived before the bounds are
         // decided, which read the counts these changes leave.
-        self.take_count_changes(&counts)?;
+        // They are the attempt's own, never the transaction's: one refused
+        // below leaves nothing a later one would count twice.
+        if !counts.is_empty() {
+            counts
+                .derive_changes(self.engine, &self.write_buffer, budget.as_deref())?
+                .map_err(|reason| CommitError::InvariantRefused { reason })?;
+        }
 
         // Before the claims: a match the attempt did not see can hold a unique
         // value it takes too, or be the pair it read as not adjacent, and what
@@ -4025,7 +4672,7 @@ impl<'a> Transaction<'a> {
         // and this sees the state they have all committed. Neither is
         // sufficient alone, and the evaluation reads storage, so it belongs
         // outside the tables rather than inside them.
-        self.check_claims()?;
+        self.check_claims(counts.changes())?;
 
         // Records written on the condition of their version. Checked here,
         // under the same admission as the write set, because this is where
@@ -4081,7 +4728,7 @@ impl<'a> Transaction<'a> {
         // the engine.
         // One mutation list for both application paths below: proposed
         // through the pipeline, or applied directly at commit_ts.
-        let mut mutations = self.seal_stamped_unit(wb, commit_ts);
+        let mut mutations = self.seal_stamped_unit(wb, counts.take_changes(), commit_ts);
 
         let mut applied_index: Option<u64> = None;
         // Whether no log holds the writes once they are applied.
@@ -4289,33 +4936,13 @@ impl<'a> Transaction<'a> {
         }
     }
 
-    /// Derive the changes this attempt makes to the kept counts of the pairs
-    /// in `counts`. Asked under the admission that holds those pairs, so no
-    /// other count of them lands beside it.
-    fn take_count_changes(
-        &mut self,
-        counts: &crate::engine::cardinality::CommitCounts,
-    ) -> Result<(), CommitError> {
-        self.kept_counts.clear();
-        if counts.is_empty() {
-            return Ok(());
-        }
-        self.kept_counts = crate::engine::cardinality::deltas(
-            self.engine,
-            counts,
-            &self.merge_adj_ops,
-            &self.write_buffer,
-        )?
-        .map_err(|reason| CommitError::InvariantRefused { reason })?;
-        Ok(())
-    }
-
-    /// Check the conditions this attempt declared against committed state.
-    fn check_claims(&mut self) -> Result<(), CommitError> {
+    /// Check the conditions this attempt declared against committed state,
+    /// `kept_counts` being the changes it makes to the kept counts.
+    fn check_claims(&mut self, kept_counts: &CountChanges) -> Result<(), CommitError> {
         if self.claims.is_empty() {
             return Ok(());
         }
-        let Err(refused) = self.evaluate_claims() else {
+        let Err(refused) = self.evaluate_claims(kept_counts) else {
             return Ok(());
         };
         // Judged against the definition in force, which may not be the
@@ -4496,16 +5123,22 @@ impl<'a> Transaction<'a> {
         self.check_expected_versions()?;
         // Its point writes are already applied, so no state before them is
         // left to count a transition from.
-        let types =
-            crate::engine::cardinality::touched_types(&self.merge_adj_ops, &self.write_buffer);
-        if !crate::engine::cardinality::plan(
+        let budget = self.write_budget.as_deref();
+        let types = crate::engine::cardinality::touched_types(
+            &self.merge_adj_ops,
+            &self.write_buffer,
+            budget,
+        )?;
+        let counts = crate::engine::cardinality::plan(
             self.engine,
             &types,
             &self.merge_adj_ops,
             &self.write_buffer,
-        )?
-        .is_empty()
-        {
+            budget,
+        )?;
+        let counted = !counts.is_empty();
+        drop((counts, types));
+        if counted {
             return Err(CommitError::InvariantRefused {
                 reason: "an edge type with kept cardinality counts is written only by a \
                          transactional commit"
@@ -4516,7 +5149,7 @@ impl<'a> Transaction<'a> {
         for (key, operand) in encode_staged_adj(&staged) {
             self.engine.merge(Partition::Adj, key, &operand)?;
         }
-        for (key, operand) in self.merge_node_deltas.drain(..) {
+        for (key, operand) in self.merge_node_deltas.take() {
             self.engine.merge(Partition::Node, &key, &operand)?;
         }
         for (key, delta) in self.merge_counter_deltas.drain().filter(|(_, d)| *d != 0) {
@@ -4612,9 +5245,13 @@ impl<'a> Transaction<'a> {
             .map(|(part, key)| (self.tree_of(*part), key.clone()))
             .collect();
         let node_tree = self.tree_of(Partition::Node);
-        for (key, _) in &self.merge_node_deltas {
-            if !scope.iter().any(|(t, k)| *t == node_tree && k == key) {
-                scope.push((node_tree, key.clone()));
+        // One record's deltas follow one another.
+        let mut last: Option<&[u8]> = None;
+        for (key, _) in self.merge_node_deltas.iter() {
+            if last.replace(key) != Some(key)
+                && !scope.iter().any(|(t, k)| *t == node_tree && k == key)
+            {
+                scope.push((node_tree, key.to_vec()));
             }
         }
         scope
@@ -4720,8 +5357,13 @@ impl<'a> Transaction<'a> {
     /// The unit of [`Self::seal_unit`] with what goes around it once the
     /// commit has its timestamp, in the order the sealed positions allow. The
     /// operation's binding ([`Self::operation_binding`]) goes after all of it.
-    fn seal_stamped_unit(&mut self, wb: WriteBuffer, commit_ts: Timestamp) -> Vec<Mutation> {
-        let mut mutations = self.seal_unit(wb);
+    fn seal_stamped_unit(
+        &mut self,
+        wb: WriteBuffer,
+        kept_counts: CountChanges,
+        commit_ts: Timestamp,
+    ) -> Vec<Mutation> {
+        let mut mutations = self.seal_unit(wb, kept_counts);
         // The principal first: the positions the sealed work names count
         // after it, in the unit's body.
         if let Some(actor) = &self.actor {
@@ -4786,45 +5428,95 @@ impl<'a> Transaction<'a> {
     /// never carries a put or a delete and a merge for one key, which the
     /// engine refuses, and the record lands as the statement left it.
     fn fold_node_deltas_into_writes(&mut self) -> Result<(), CommitError> {
-        use coordinode_core::graph::doc_delta::{DocDelta, PREFIX_DOC_DELTA};
+        use crate::engine::merge::{
+            DeltaOperandError, apply_doc_deltas_charged, decode_delta_operands, decode_node_record,
+        };
+        use coordinode_core::budget::{BatchedWork, QueryBudget, push_charged};
         use coordinode_core::graph::node::NodeRecord;
 
-        if self.merge_node_deltas.is_empty() {
+        if self.merge_node_deltas.is_empty() || self.write_buffer.is_empty() {
             return Ok(());
         }
-        let deltas = std::mem::take(&mut self.merge_node_deltas);
-        let mut folded: HashMap<Vec<u8>, Vec<DocDelta>> = HashMap::new();
-        for (key, operand) in deltas {
-            match self.write_buffer.get(&(Partition::Node, key.clone())) {
-                None => self.merge_node_deltas.push((key, operand)),
-                // Deleted in this attempt: nothing is left for it to change.
-                Some(None) => {}
-                Some(Some(_)) => {
-                    let delta = match operand.split_first() {
-                        Some((&PREFIX_DOC_DELTA, body)) => DocDelta::decode(body).map_err(|e| {
-                            CommitError::Serialization(format!("node document delta: {e}"))
-                        })?,
-                        _ => {
-                            return Err(CommitError::Serialization(
-                                "node operand without the document-delta prefix".to_string(),
-                            ));
-                        }
-                    };
-                    folded.entry(key).or_default().push(delta);
-                }
+        let paying = self.write_budget.clone();
+        // Made only for a transaction no budget pays for.
+        let unlimited;
+        let budget = match &paying {
+            Some(budget) => budget.as_ref(),
+            None => {
+                unlimited = QueryBudget::new(u64::MAX);
+                &unlimited
+            }
+        };
+
+        // The nodes that have deltas and are written whole. The deltas of the
+        // others stay staged as they are.
+        let mut held = budget.empty_charge();
+        let mut nodes: Vec<StagedKey> = Vec::new();
+        let mut work = BatchedWork::new(budget);
+        let mut probe: StagedKey = (Partition::Node, Vec::new());
+        for (at, (key, _)) in self.merge_node_deltas.iter().enumerate() {
+            work.add(1).map_err(CommitError::Budget)?;
+            // A node's deltas follow one another and are looked up once.
+            if at > 0 && probe.1 == key {
+                continue;
+            }
+            probe.1.clear();
+            probe.1.extend_from_slice(key);
+            if self.write_buffer.contains_key(&probe) {
+                held.grow(key.len() as u64).map_err(CommitError::Budget)?;
+                push_charged(&mut nodes, probe.clone(), &mut held).map_err(CommitError::Budget)?;
             }
         }
-        for (key, deltas) in folded {
-            let slot = self.write_buffer.get_mut(&(Partition::Node, key));
-            let Some(Some(bytes)) = slot else {
+        work.finish().map_err(CommitError::Budget)?;
+
+        for key in nodes {
+            // Before a record of any size is decoded; the deltas count their
+            // own work.
+            budget.check().map_err(CommitError::Budget)?;
+            // Deleted in this attempt: nothing is left for them to change.
+            let Some(Some(bytes)) = self.write_buffer.get_mut(&key) else {
+                self.drop_node_deltas(&key.1);
                 continue;
             };
-            let mut record = crate::engine::merge::decode_node_record(bytes).map_err(|e| {
+            let undecodable = |e: &dyn std::fmt::Display| {
                 CommitError::Serialization(format!("node record under a delta: {e}"))
-            })?;
-            crate::engine::merge::apply_doc_deltas_to_record(&mut record, &deltas);
-            *bytes = NodeRecord::to_msgpack(&record)
-                .map_err(|e| CommitError::Serialization(format!("node record: {e}")))?;
+            };
+            let bound = NodeRecord::decode_bound(bytes).map_err(|e| undecodable(&e))?;
+            let mut held = budget.reserve(bound as u64).map_err(CommitError::Budget)?;
+            let mut record = decode_node_record(bytes).map_err(|e| undecodable(&e))?;
+            {
+                let mut decoded = budget.empty_charge();
+                let operands = self.merge_node_deltas.of(&key.1);
+                let deltas =
+                    decode_delta_operands(operands, &mut decoded).map_err(|e| match e {
+                        DeltaOperandError::Budget(stop) => CommitError::Budget(stop),
+                        e => CommitError::Serialization(format!("node document delta: {e}")),
+                    })?;
+                apply_doc_deltas_charged(&mut record, &deltas, &mut held)
+                    .map_err(CommitError::Budget)?;
+            }
+            // Beside the bytes it replaces, until they are freed.
+            let unencodable = |e| CommitError::Serialization(format!("node record: {e}"));
+            let sorting = budget
+                .reserve(record.sorting_bytes() as u64)
+                .map_err(CommitError::Budget)?;
+            let len = record.encoded_len().map_err(unencodable)?;
+            let staged = budget.reserve(len as u64).map_err(CommitError::Budget)?;
+            let value = record.to_msgpack_sized(len).map_err(unencodable)?;
+            drop(sorting);
+            staged.keep_until_query_ends();
+            let old = std::mem::replace(bytes, value);
+            let freed = old.capacity();
+            drop(old);
+            let own = self
+                .earlier
+                .as_ref()
+                .is_none_or(|earlier| earlier.rewritten.holds(Staged::Write, key.0, &key.1));
+            if own && let Some(paying) = &paying {
+                paying.give_back_kept(freed as u64);
+            }
+            // In the record now.
+            self.drop_node_deltas(&key.1);
         }
         Ok(())
     }
@@ -4897,12 +5589,12 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
-    /// The unit this attempt commits, from its drained write buffer `wb` and
-    /// merge buffers: point writes (a DERIVED index's entries left out),
+    /// The unit this attempt commits, from its drained write buffer `wb`, the
+    /// changes `kept_counts` to the kept counts and its merge buffers: point writes (a DERIVED index's entries left out),
     /// merge operands in their staged order, dense delete runs coalesced into
     /// range deletes, and last the sealed DERIVED work, whose record sources
     /// name positions of this final list.
-    fn seal_unit(&mut self, wb: WriteBuffer) -> Vec<Mutation> {
+    fn seal_unit(&mut self, wb: WriteBuffer, kept_counts: CountChanges) -> Vec<Mutation> {
         let derived = std::mem::take(&mut self.derived);
         debug_assert!(
             self.range_removals.iter().all(|(rp, start, end)| {
@@ -4912,14 +5604,32 @@ impl<'a> Transaction<'a> {
             }),
             "an attempt writes inside a range it removes"
         );
-        let mut mutations: Vec<Mutation> = std::mem::take(&mut self.range_removals)
-            .into_iter()
-            .map(|(part, start, end)| Mutation::RemoveRange {
+        // Adj merge operands: bypass MVCC, raw keys, staged order kept.
+        let staged = std::mem::take(&mut self.merge_adj_ops);
+        let adjacency = encode_staged_adj(&staged);
+        // Room for the whole unit at once, what is added once it has its
+        // timestamp included: grown by doubling, the list would lie in memory
+        // twice while it moves.
+        const PRINCIPAL_NAMESPACE_EFFECTS_BINDING: usize = 4;
+        let mut mutations: Vec<Mutation> = Vec::with_capacity(
+            self.range_removals.len()
+                + wb.len()
+                + adjacency.len()
+                + self.merge_node_deltas.len()
+                + self.merge_counter_deltas.len()
+                + kept_counts.len()
+                + derived.len()
+                + self.stamped.len()
+                + self.catalog_changes.len()
+                + PRINCIPAL_NAMESPACE_EFFECTS_BINDING,
+        );
+        mutations.extend(std::mem::take(&mut self.range_removals).into_iter().map(
+            |(part, start, end)| Mutation::RemoveRange {
                 partition: partition_to_id(part),
                 start,
                 end,
-            })
-            .collect();
+            },
+        ));
         let genuine_ranges = mutations.len();
         mutations.extend(
             wb.into_iter()
@@ -4937,16 +5647,14 @@ impl<'a> Transaction<'a> {
                 }),
         );
 
-        // Adj merge operands: bypass MVCC, raw keys, staged order kept.
-        let staged = std::mem::take(&mut self.merge_adj_ops);
-        for (key, operand) in encode_staged_adj(&staged) {
+        for (key, operand) in adjacency {
             mutations.push(Mutation::Merge {
                 partition: PartitionId::Adj,
                 key: key.to_vec(),
                 operand,
             });
         }
-        for (key, operand) in self.merge_node_deltas.drain(..) {
+        for (key, operand) in self.merge_node_deltas.take() {
             mutations.push(Mutation::Merge {
                 partition: PartitionId::Node,
                 key,
@@ -4956,7 +5664,7 @@ impl<'a> Transaction<'a> {
         for (key, delta) in self
             .merge_counter_deltas
             .drain()
-            .chain(self.kept_counts.drain())
+            .chain(kept_counts)
             .filter(|(_, d)| *d != 0)
         {
             mutations.push(Mutation::Merge {
@@ -5311,8 +6019,9 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
-    /// Keyset-resumed page of a prefix scan, reading the transaction's pinned
-    /// snapshot. Returns up to `limit` rows whose key carries `prefix`, starting
+    /// Keyset-resumed page of a prefix scan over `parts`, reading the
+    /// transaction's pinned snapshot. Returns up to `limit` rows whose key
+    /// carries `prefix`, those of every partition in one key order, starting
     /// strictly after `start_after` (or at the prefix start when `None`), plus
     /// the last key returned (the next page's resume point) and whether the
     /// prefix is exhausted. Each returned key is OCC-tracked.
@@ -5324,12 +6033,12 @@ impl<'a> Transaction<'a> {
     /// buffered writes over the prefix.
     pub fn prefix_scan_paged(
         &mut self,
-        part: Partition,
+        parts: &[Partition],
         prefix: &[u8],
         start_after: Option<&[u8]>,
         limit: usize,
     ) -> StorageResult<PagedScan> {
-        self.prefix_scan_paged_records(part, prefix, start_after, limit)
+        self.prefix_scan_paged_records(parts, prefix, start_after, limit)
     }
 
     /// [`Self::prefix_scan_paged`] whose rows also hold what `S` keeps of
@@ -5340,7 +6049,7 @@ impl<'a> Transaction<'a> {
     /// A storage failure.
     pub fn prefix_scan_paged_records<S: KeepRevision>(
         &mut self,
-        part: Partition,
+        parts: &[Partition],
         prefix: &[u8],
         start_after: Option<&[u8]>,
         limit: usize,
@@ -5355,60 +6064,35 @@ impl<'a> Transaction<'a> {
             None => prefix.to_vec(),
         };
         let end = prefix_upper_bound(prefix);
-        let iter = self.base_range_seekable(part, &start, &end)?;
-
-        let mut rows = Vec::with_capacity(limit);
-        let mut exhausted = true;
-        for guard in iter {
-            let (key, value) = guard.into_inner()?;
-            if !key.starts_with(prefix) {
-                continue;
-            }
-            if rows.len() == limit {
-                // At least one more matching row exists beyond this page.
-                exhausted = false;
-                break;
-            }
-            let revision = S::keep(|| self.told_revision(value.revision()));
-            rows.push((key.to_vec(), revision.page(&value)));
-        }
-
         // Paged rows are not conflict-tracked by default. This is the exact
         // case the FOR UPDATE design exists for: a long cursor pinning every
         // observed page into the conflict set would make large read-mostly
         // transactions unable to commit next to any writer. FOR UPDATE opts
         // the rows the caller will update back in, via `ensure_occ_scope`.
-        let last_key = rows.last().map(|(k, _): &(Vec<u8>, _)| k.clone());
-        Ok(PagedScan {
-            rows,
-            last_key,
-            exhausted,
-        })
+        let within = |key: &[u8]| key.starts_with(prefix);
+        self.page_of(parts, (&start, &end), within, limit, None)
     }
 
-    /// [`Self::prefix_scan_paged`] holding the page within `budget`: every
+    /// [`Self::prefix_scan_paged`] holding the page within a budget: every
     /// growth of the page's row list, every row copied into it and the
-    /// cursor copied out of it are charged to `budget` before the memory is
-    /// taken, and the charges stay with `budget` for as long as it lives. A
+    /// cursor copied out of it are paid by `held` before the memory is
+    /// taken; the caller keeps `held` for as long as it keeps the page. A
     /// row that does not fit stops the read with the budget's refusal before
     /// it is copied.
     ///
     /// # Errors
     ///
     /// A storage failure, or the budget's refusal ([`StorageError::Budget`]).
-    pub fn prefix_scan_paged_charged(
+    pub fn prefix_scan_paged_charged<S: KeepRevision>(
         &mut self,
-        part: Partition,
+        parts: &[Partition],
         prefix: &[u8],
         start_after: Option<&[u8]>,
         limit: usize,
-        budget: &coordinode_core::budget::QueryBudget,
-    ) -> StorageResult<PagedScan> {
+        held: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StorageResult<PagedScan<S>> {
         // Bytes of `n` bytes' worth of memory about to exist: fits in u64.
-        let charge = |n: usize| -> Result<(), coordinode_core::budget::BudgetStop> {
-            budget.reserve(n as u64)?.keep_until_query_ends();
-            Ok(())
-        };
+        let mut charge = |n: usize| held.grow(n as u64);
         let start = match start_after {
             Some(after) => {
                 charge(after.len() + 1)?;
@@ -5424,33 +6108,71 @@ impl<'a> Transaction<'a> {
             }
         };
         let end = prefix_upper_bound(prefix);
-        let iter = self.base_range_seekable(part, &start, &end)?;
+        let within = |key: &[u8]| key.starts_with(prefix);
+        self.page_of(parts, (&start, &end), within, limit, Some(held))
+    }
 
-        let mut rows: Vec<KvPair> = Vec::new();
+    /// The first `limit` rows of the committed snapshot over `parts` with keys
+    /// from `start` on, as long as they are `within` the scan, in one key
+    /// order. A row is copied once, into the page, wherever it came from: a
+    /// key family split over partitions has no key in two of them. `held`,
+    /// when given, pays for the page before it is taken.
+    fn page_of<S: KeepRevision>(
+        &self,
+        parts: &[Partition],
+        (start, end): (&[u8], &[u8]),
+        within: impl Fn(&[u8]) -> bool,
+        limit: usize,
+        mut held: Option<&mut coordinode_core::budget::MemoryCharge<'_>>,
+    ) -> StorageResult<PagedScan<S>> {
+        let row = core::mem::size_of::<(Vec<u8>, S::Paged)>();
+        /// Pay for `n` bytes of memory about to exist: fits in u64.
+        fn charge(
+            held: &mut Option<&mut coordinode_core::budget::MemoryCharge<'_>>,
+            n: usize,
+        ) -> Result<(), coordinode_core::budget::BudgetStop> {
+            held.as_mut().map_or(Ok(()), |held| held.grow(n as u64))
+        }
+        let mut sources = Vec::with_capacity(parts.len());
+        for &part in parts {
+            let rows = self.base_range_seekable(part, start, end)?;
+            sources.push(PageSource::new(rows, &within)?);
+        }
+        let mut rows: Vec<(Vec<u8>, S::Paged)> = Vec::new();
         let mut exhausted = true;
-        for guard in iter {
-            let (key, value) = guard.into_inner()?;
-            if !key.starts_with(prefix) {
-                continue;
-            }
+        while let Some(source) = sources
+            .iter_mut()
+            .filter(|source| source.head.is_some())
+            .min_by(|a, b| a.head_key().cmp(&b.head_key()))
+        {
             if rows.len() == limit {
                 // At least one more matching row exists beyond this page.
                 exhausted = false;
                 break;
             }
+            let Some((key, value)) = source.head.take() else {
+                break;
+            };
             if rows.len() == rows.capacity() {
                 // The list grows by as many slots as it holds, at least four,
-                // never past the page.
-                let more = rows.len().max(4).min(limit - rows.len());
-                charge(more * core::mem::size_of::<KvPair>())?;
+                // never past the page. The new one is paid for whole: the old
+                // one is there until the rows have moved.
+                let room = rows.capacity();
+                let more = room.max(4).min(limit - room);
+                charge(&mut held, (room + more) * row)?;
                 rows.reserve_exact(more);
+                if let Some(held) = &mut held {
+                    held.shrink((room * row) as u64);
+                }
             }
-            charge(key.len() + value.len())?;
-            rows.push((key.to_vec(), value.to_vec()));
+            charge(&mut held, key.len() + value.len())?;
+            let revision = S::keep(|| self.told_revision(value.revision()));
+            rows.push((key.to_vec(), revision.page(&value)));
+            source.advance(&within)?;
         }
         let last_key = match rows.last() {
             Some((k, _)) => {
-                charge(k.len())?;
+                charge(&mut held, k.len())?;
                 Some(k.clone())
             }
             None => None,
@@ -5462,14 +6184,14 @@ impl<'a> Transaction<'a> {
         })
     }
 
-    /// At most `limit` rows of `part` with keys in `[start, end)`, in key
+    /// At most `limit` rows of `parts` with keys in `[start, end)`, in key
     /// order, strictly after `start_after` when given, with the same paging,
     /// snapshot and tracking contract as [`Self::prefix_scan_paged`]: an
     /// ordered index read for the entries below a bound, which a prefix
     /// cannot express.
     pub fn range_scan_paged(
         &mut self,
-        part: Partition,
+        parts: &[Partition],
         start: &[u8],
         end: &[u8],
         start_after: Option<&[u8]>,
@@ -5483,28 +6205,47 @@ impl<'a> Transaction<'a> {
             }
             _ => start.to_vec(),
         };
-        let mut rows: Vec<KvPair> = Vec::with_capacity(limit);
-        let mut exhausted = true;
-        if from.as_slice() < end {
-            // The engine's range bound is inclusive; `end` is not.
-            for guard in self.base_range_seekable(part, &from, end)? {
-                let (key, value) = guard.into_inner()?;
-                if key.as_ref() >= end {
-                    break;
-                }
-                if rows.len() == limit {
-                    exhausted = false;
-                    break;
-                }
-                rows.push((key.to_vec(), value.to_vec()));
-            }
+        if from.as_slice() >= end {
+            return Ok(PagedScan {
+                rows: Vec::new(),
+                last_key: None,
+                exhausted: true,
+            });
         }
-        let last_key = rows.last().map(|(k, _)| k.clone());
-        Ok(PagedScan {
-            rows,
-            last_key,
-            exhausted,
-        })
+        // The engine's range bound is inclusive; `end` is not.
+        let within = |key: &[u8]| key < end;
+        self.page_of(parts, (&from, end), within, limit, None)
+    }
+}
+
+/// The rows of one partition a page is read from, the next of them held
+/// where the engine keeps it while those of the others are compared.
+struct PageSource {
+    rows: crate::engine::SeekableStorageIter,
+    head: Option<(lsm_tree::UserKey, crate::engine::Payload)>,
+}
+
+impl PageSource {
+    fn new(
+        rows: crate::engine::SeekableStorageIter,
+        within: &impl Fn(&[u8]) -> bool,
+    ) -> StorageResult<Self> {
+        let mut source = Self { rows, head: None };
+        source.advance(within)?;
+        Ok(source)
+    }
+
+    /// Stand at the next row, at none past the last one `within` the scan.
+    fn advance(&mut self, within: &impl Fn(&[u8]) -> bool) -> StorageResult<()> {
+        self.head = match self.rows.next() {
+            Some(row) => Some(row.into_inner()?).filter(|(key, _)| within(key)),
+            None => None,
+        };
+        Ok(())
+    }
+
+    fn head_key(&self) -> Option<&[u8]> {
+        self.head.as_ref().map(|(key, _)| key.as_ref())
     }
 }
 
@@ -5662,14 +6403,14 @@ fn prefix_upper_bound(prefix: &[u8]) -> Vec<u8> {
     end
 }
 
-/// `stored` rows overlaid with `overlay` rows, both in key order, into one
-/// list in key order: an overlay row replaces the stored row of its key.
 /// Bytes a row holds while a budgeted scan hands it on: its key and value.
 fn row_bytes(key: &[u8], value: &[u8]) -> u64 {
     // Both are slices of memory that exists, so their sum fits in u64.
     (key.len() + value.len()) as u64
 }
 
+/// `stored` rows overlaid with `overlay` rows, both in key order, into one
+/// list in key order: an overlay row replaces the stored row of its key.
 fn merge_overlay(stored: Vec<KvPair>, overlay: Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Vec<KvPair> {
     if overlay.is_empty() {
         return stored;
@@ -5696,6 +6437,20 @@ mod derived;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod replaced_write_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod write_payment_tests;
+
+pub(crate) mod tree_room;
+use tree_room::TreeRoom;
+
+mod written_at;
+use written_at::{written_at, written_from};
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]

@@ -156,7 +156,7 @@ fn same_state(a: &PieceState, b: &PieceState, fields: TimelineFields) -> bool {
             let observable = |record: &NodeRecord| {
                 let mut record = record.clone();
                 for field in [fields.valid_to, fields.deleted].into_iter().flatten() {
-                    record.props.remove(&field);
+                    record.remove(field);
                 }
                 record
             };

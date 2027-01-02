@@ -62,6 +62,53 @@ impl UidPack {
         self.blocks.iter().map(|b| u64::from(b.num_uids)).sum()
     }
 
+    /// An upper bound of the bytes [`Self::from_slice`] takes for `data`, read
+    /// from its head alone: what a reader holding to a memory budget reserves
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// A head that is not a pack's.
+    pub fn decode_bound(data: &[u8]) -> Result<u64, rmp_serde::decode::Error> {
+        /// The decoder makes room at once for as many blocks as told, up to
+        /// this many bytes of them.
+        const AT_ONCE: usize = 1 << 20;
+        let syntax = |e: &dyn core::fmt::Display| {
+            rmp_serde::decode::Error::Syntax(format!("posting list: {e}"))
+        };
+        let mut rest = data;
+        rmp::decode::read_array_len(&mut rest).map_err(|e| syntax(&e))?;
+        let _block_size: u32 = rmp::decode::read_int(&mut rest).map_err(|e| syntax(&e))?;
+        let blocks = rmp::decode::read_array_len(&mut rest).map_err(|e| syntax(&e))? as usize;
+        if blocks > rest.len() {
+            return Err(syntax(&"more blocks declared than there are bytes"));
+        }
+        let slots = blocks * core::mem::size_of::<UidBlock>();
+        // Past that it doubles, the list it moves from still there.
+        let slots = if slots <= AT_ONCE { slots } else { 3 * slots };
+        // A byte of the deltas takes one of `data` at least.
+        Ok((slots + rest.len()) as u64)
+    }
+
+    /// The pack stored as `data`.
+    ///
+    /// # Errors
+    ///
+    /// Bytes that are not a pack.
+    pub fn from_slice(data: &[u8]) -> Result<Self, rmp_serde::decode::Error> {
+        rmp_serde::from_slice(data)
+    }
+
+    /// What [`decode_uids`] takes while it reads the largest block, beside the
+    /// list it fills: the block's UIDs and their deltas.
+    pub fn block_decode_bytes(&self) -> u64 {
+        let largest = self.blocks.iter().map(|b| u64::from(b.num_uids)).max();
+        largest.map_or(0, |uids| {
+            uids * core::mem::size_of::<u64>() as u64
+                + uids.next_multiple_of(4) * core::mem::size_of::<u32>() as u64
+        })
+    }
+
     /// Check if the pack is empty.
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty()

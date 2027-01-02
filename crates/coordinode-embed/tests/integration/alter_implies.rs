@@ -1855,18 +1855,29 @@ fn a_coupled_change_moves_a_unique_value_between_holders() {
     assert!(err.contains('v') || err.contains("unique"), "{err}");
 }
 
-/// Setting the implication a type already has changes nothing.
+/// Setting the implication a type already has changes nothing, in whatever
+/// order its labels are written and however often: no revision is published
+/// and no proof begun.
+/// Bug prevented: the labels as written were compared with the definition's
+/// sorted ones, and the same set in another order was certified again.
 #[test]
 fn the_implication_in_force_is_unchanged() {
     let mut db = things();
-    db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)")
+    db.execute_cypher("CREATE NODE TYPE Item WITH (title: STRING)")
+        .expect("another label to imply");
+    db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Item, Thing)")
         .expect("alter");
-    let rows = db
-        .execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing, Thing)")
-        .expect("again");
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(implies_of(rows[0].get("implies")), ["Thing"]);
-    assert_eq!(rows[0].get("changed"), Some(&Value::Bool(false)));
+    let before = definition_of(&db, "Task");
+    for again in ["Item, Thing", "Thing, Item", "Thing, Item, Thing"] {
+        let rows = db
+            .execute_cypher(&format!("ALTER NODE TYPE Task SET IMPLIES ({again})"))
+            .expect(again);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(implies_of(rows[0].get("implies")), ["Item", "Thing"]);
+        assert_eq!(rows[0].get("changed"), Some(&Value::Bool(false)), "{again}");
+        assert_eq!(rows[0].get("operation"), Some(&Value::Null), "{again}");
+        assert_eq!(definition_of(&db, "Task"), before, "{again}");
+    }
 }
 
 /// What the new implication may say is checked as a declaration is: the
@@ -2713,4 +2724,85 @@ fn an_implication_change_publishes_within_the_statement_memory() {
         .execute_cypher("ALTER NODE TYPE Task SET IMPLIES (Thing)")
         .expect("the change, nothing of the refused one published");
     assert_eq!(implies_of(rows[0].get("implies")), ["Thing"]);
+}
+
+/// The definition of `label` in the catalog.
+fn definition_of(db: &Database, label: &str) -> coordinode_core::schema::definition::LabelSchema {
+    use coordinode_modality::SchemaStore as _;
+    coordinode_modality::LocalSchemaStore::new(db.engine())
+        .load_label(label)
+        .expect("read the catalog")
+        .expect("declared")
+}
+
+/// A change that moves one label goes through all its type implies on either
+/// side of it, and pays for that: over hundreds of ancestors, each reached in
+/// many ways, a statement without room for them is refused before anything is
+/// published, the definition standing as it was. With room for each ancestor
+/// once the change is put in force, and moves the one label it is about.
+/// Bug prevented: the names met were held outside the statement's memory,
+/// each as many times as a way led to it.
+#[test]
+fn a_small_change_over_many_common_ancestors_is_paid_for() {
+    use coordinode_core::budget::BudgetStop;
+    use coordinode_embed::DatabaseError;
+    use coordinode_embed::db::StatementOptions;
+    use coordinode_modality::SchemaStore as _;
+
+    // Two a layer: a definition of theirs is small against all the names.
+    const LAYERS: usize = 128;
+    const WIDE: usize = 2;
+    const CHANGE: &str = "ALTER NODE TYPE Task SET IMPLIES (L00x00, Gained)";
+    // Every ancestor's name is longer than a kilobyte.
+    let long = "x".repeat(1 << 10);
+    let name = |layer: usize, at: usize| match (layer, at) {
+        (0, 0) => "L00x00".to_string(),
+        _ => format!("L{layer:03}x{at:02}{long}"),
+    };
+
+    let mut db = things();
+    db.execute_cypher("CREATE NODE TYPE Gained WITH (title: STRING)")
+        .expect("the label to gain");
+    let store = coordinode_modality::LocalSchemaStore::new(db.engine());
+    for layer in (0..LAYERS).rev() {
+        for at in 0..WIDE {
+            let mut label =
+                coordinode_core::schema::definition::LabelSchema::new_node_id(name(layer, at));
+            if layer + 1 < LAYERS {
+                label.set_implies((0..WIDE).map(|to| name(layer + 1, to)).collect());
+            }
+            store.save_label(&label).expect("an ancestor");
+        }
+    }
+    db.execute_cypher("ALTER NODE TYPE Task SET IMPLIES (L00x00)")
+        .expect("the common part");
+    let before = definition_of(&db, "Task");
+
+    let within = |limit: u64| {
+        let options = StatementOptions {
+            query_memory_limit: Some(limit),
+            ..StatementOptions::default()
+        };
+        db.execute_cypher_shared_with(CHANGE, None, None, &options)
+    };
+    let names = (LAYERS * WIDE * long.len()) as u64;
+    let refused = within(names).map(|changed| changed.rows);
+    assert!(
+        matches!(
+            refused,
+            Err(DatabaseError::Budget(BudgetStop::Memory { limit, .. })) if limit == names
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(definition_of(&db, "Task"), before, "refused for memory");
+
+    let changed = within(16 * names).expect("room for each ancestor once");
+    assert_eq!(changed.rows[0].get("changed"), Some(&Value::Bool(true)));
+    assert_eq!(definition_of(&db, "Task").implies(), ["Gained", "L00x00"]);
+    db.execute_cypher("CREATE (:Task {title: 'late'})")
+        .expect("a carrier");
+    for label in ["Gained", "L00x00"] {
+        let query = format!("MATCH (n:{label}) RETURN n");
+        assert_eq!(count(&mut db, &query), 1, "{label}");
+    }
 }

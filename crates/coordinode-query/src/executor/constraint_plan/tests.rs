@@ -41,6 +41,22 @@ fn a_uniqueness_is_planned_validating_with_its_owned_index() {
     assert!(owned.descriptor.sparse);
 }
 
+/// A constraint keeps the name it is declared with; one declared without any
+/// is named after its label, every property in order, and its kind.
+#[test]
+fn a_constraint_is_named_as_declared_or_after_what_it_requires() {
+    let mut asked = request(ConstraintKind::NodeKey);
+    asked.properties = vec!["tenant".into(), "email".into()];
+    assert_eq!(asked.resolved_name(), "User_tenant_email_node_key");
+    asked.kind = ConstraintKind::NotNull;
+    assert_eq!(asked.resolved_name(), "User_tenant_email_not_null");
+    asked.kind = ConstraintKind::Type(PropertyType::Int);
+    asked.properties.truncate(1);
+    assert_eq!(asked.resolved_name(), "User_tenant_type");
+    asked.name = Some("one_tenant".into());
+    assert_eq!(asked.resolved_name(), "one_tenant");
+}
+
 /// A key requires its values of every node, so its index is not sparse.
 #[test]
 fn a_key_owns_a_dense_index() {

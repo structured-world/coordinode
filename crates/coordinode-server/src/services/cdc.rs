@@ -30,8 +30,10 @@ use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Response, Status};
 
-use coordinode_core::budget::QueryBudget;
-use coordinode_core::operations::{ChangeStreamTransport, ChangeStreamWait};
+use coordinode_core::budget::{BudgetStop, MemoryCharge, QueryBudget};
+use coordinode_core::operations::{
+    ChangeStreamSnapshot, ChangeStreamTransport, ChangeStreamWait, OperationsView, SessionSnapshot,
+};
 use coordinode_core::schema::label_id::LabelId;
 use coordinode_modality::change_interest::{InterestRefusal, resolve_change_interest};
 use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
@@ -111,9 +113,17 @@ fn admit_reader(
 }
 
 impl ChangeEventServiceImpl {
-    /// Every change stream this node delivers now, of either transport.
-    pub fn change_streams(&self) -> Vec<coordinode_core::operations::ChangeStreamSnapshot> {
-        self.live.snapshot(Some((self.applied)()))
+    /// Every change stream this node delivers now, of either transport, in
+    /// memory `paid` pays for.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the budget `paid` belongs to.
+    pub fn change_streams(
+        &self,
+        paid: &mut MemoryCharge<'_>,
+    ) -> Result<Vec<ChangeStreamSnapshot>, BudgetStop> {
+        self.live.snapshot(Some((self.applied)()), paid)
     }
 
     /// A service streaming shard `shard_id`'s Raft log, applied by `engine`,
@@ -199,13 +209,16 @@ impl NodeOperations {
     }
 }
 
-impl coordinode_core::operations::OperationsView for NodeOperations {
-    fn sessions(&self) -> Vec<coordinode_core::operations::SessionSnapshot> {
-        self.sessions.sessions()
+impl OperationsView for NodeOperations {
+    fn sessions(&self, paid: &mut MemoryCharge<'_>) -> Result<Vec<SessionSnapshot>, BudgetStop> {
+        self.sessions.sessions(paid)
     }
 
-    fn change_streams(&self) -> Vec<coordinode_core::operations::ChangeStreamSnapshot> {
-        self.streams.change_streams()
+    fn change_streams(
+        &self,
+        paid: &mut MemoryCharge<'_>,
+    ) -> Result<Vec<ChangeStreamSnapshot>, BudgetStop> {
+        self.streams.change_streams(paid)
     }
 }
 

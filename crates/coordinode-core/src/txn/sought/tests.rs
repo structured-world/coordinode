@@ -20,10 +20,8 @@ fn sought(labels: &[&str], properties: &[(&str, Value)]) -> SoughtNode {
 }
 
 /// The key `value` is looked up by.
-fn key(value: &Value) -> Vec<u8> {
-    let mut out = Vec::new();
-    SoughtNode::append_lookup_key(value, &mut out);
-    out
+fn key(value: &Value) -> u64 {
+    SoughtNode::extended_lookup_key(SoughtNode::NO_VALUES_KEY, value)
 }
 
 /// The key claimed for `sought`, none of its lists declared unordered.
@@ -167,6 +165,52 @@ fn equal_values_share_a_key() {
         assert!(a.same_value(b), "{a:?} equals {b:?}");
         assert_eq!(key(a), key(b), "{a:?} and {b:?}");
         assert_eq!(value_key(a), value_key(b), "{a:?} and {b:?}");
+    }
+}
+
+/// A value of any kind inside a list or a map is looked up as the document
+/// made of it is: it may be stored in the one form and sought in the other.
+#[test]
+fn nested_values_share_a_key_with_their_document() {
+    use crate::graph::types::{GeoValue, PathRel, PathValue};
+
+    let rel = |discriminator| PathRel {
+        edge_type: "R".into(),
+        source: 1,
+        target: 2,
+        discriminator,
+    };
+    let fields = [("a".to_string(), Value::Timestamp(5))];
+    let nested = [
+        Value::Null,
+        Value::Bool(true),
+        Value::Int(-3),
+        Value::Float(0.25),
+        Value::Float(-0.0),
+        Value::Float(f64::NAN),
+        Value::String("s".into()),
+        Value::Timestamp(7),
+        Value::Blob(vec![1, 2]),
+        Value::Binary(vec![1, 2]),
+        Value::Vector(vec![1.0, 0.1]),
+        Value::MultiVector(vec![vec![1.0], vec![0.1, 2.0]]),
+        Value::Array(vec![Value::Vector(vec![0.5]), Value::Int(1)]),
+        Value::Map(fields.into()),
+        Value::Geo(GeoValue::Point { lat: 1.0, lon: 0.5 }),
+        Value::Path(PathValue {
+            nodes: vec![1, 2, 1],
+            rels: vec![rel(None), rel(Some(Value::String("x".into())))],
+        }),
+        document(rmpv::Value::Ext(5, vec![1])),
+    ];
+    for value in nested {
+        for holder in [
+            Value::Array(vec![value.clone()]),
+            Value::Map([("v".to_string(), value.clone())].into()),
+        ] {
+            let same = document(holder.to_rmpv());
+            assert_eq!(key(&holder), key(&same), "{holder:?}");
+        }
     }
 }
 

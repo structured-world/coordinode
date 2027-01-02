@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use coordinode_core::budget::{BatchedWork, BudgetStop, QueryBudget};
+use tantivy::query::ConstScoreQuery;
 
 use super::*;
 use crate::tantivy::TextIndex;
@@ -35,8 +36,7 @@ fn text(tf: usize, len: usize) -> String {
     words.collect::<Vec<_>>().join(" ")
 }
 
-/// An index under `dir`, recreated from its source (node ids in a column) or
-/// opened as it stands (node ids only in the stored documents).
+/// An index under `dir`, recreated from its source or opened as it stands.
 fn index(dir: &Path, scratch: bool) -> TextIndex {
     let dir = dir.join("idx");
     let made = if scratch {
@@ -195,7 +195,7 @@ fn blocks_that_cannot_rank_are_not_scored() {
 }
 
 /// Every cut of the list is the head of the whole ranking, by single word
-/// and by a query of several clauses, with node ids in a column and without.
+/// and by a query of several clauses, however the index was made.
 #[test]
 fn a_cut_list_is_the_head_of_the_whole_ranking() {
     for scratch in [true, false] {
@@ -263,6 +263,32 @@ fn every_search_cuts_equal_scores_by_node_id() {
     }
 }
 
+/// A match without a node id fails the search. Bug prevented: it was left out
+/// of what was found with nothing told.
+#[test]
+fn a_match_without_a_node_id_is_an_error() {
+    for others in [0u64, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = index(dir.path(), false);
+        idx.commit_writes(|index| {
+            // Beside one that has it, the segment has the column.
+            for id in 0..others {
+                let doc = tantivy::doc!(index.node_id_field => id, index.body_field => "hit");
+                index.writer.add_document(doc)?;
+            }
+            let doc = tantivy::doc!(index.body_field => "hit");
+            index.writer.add_document(doc)?;
+            Ok(())
+        })
+        .unwrap();
+        let found = idx.search("hit", 10);
+        assert!(
+            matches!(&found, Err(TextSearchError::IndexCorrupted(why)) if why.contains("node id")),
+            "{others} others: {found:?}"
+        );
+    }
+}
+
 /// A deleted document is no match, also when it would have been the best.
 #[test]
 fn a_deleted_document_does_not_rank() {
@@ -284,14 +310,30 @@ fn a_list_is_charged_for_what_it_holds() {
     let docs: Vec<(u64, &str)> = (0..1_000).map(|id| (id, "hit")).collect();
     idx.add_documents_batch(&docs).unwrap();
     let one = core::mem::size_of::<Ranked>() as u64;
+    // What running a query takes is paid before its list.
+    let running = |query: &dyn Query| {
+        let mut reported = Reported::default();
+        let Ok(()) = ExpandedQuery::of(query).pay(&mut reported);
+        assert!(reported.scratch > 0);
+        reported.scratch
+    };
+    let of_word = running(&word(&idx));
 
     let (_, reported) = ranking(&idx, &word(&idx), Matches::Top(3));
-    assert_eq!(reported.scratch, 3 * one);
+    assert_eq!(reported.scratch, of_word + 3 * one);
     let (_, reported) = ranking(&idx, &word(&idx), Matches::Top(100));
-    assert_eq!(reported.scratch, 100 * one);
-    // 64, 128, .., 1024, and the bitset a scorer may hold.
+    assert_eq!(reported.scratch, of_word + 100 * one);
+    // 64, 128, .., 1024; a word's scorer holds nothing of the segment's size.
     let (_, reported) = ranking(&idx, &word(&idx), Matches::All);
-    assert_eq!(reported.scratch, 1_024 * one + 1_000 / 8);
+    assert_eq!(reported.scratch, of_word + 1_024 * one);
+    // One that may hold a bitset of the segment is charged for it.
+    let opaque = ConstScoreQuery::new(Box::new(word(&idx)), 1.0);
+    let (_, reported) = ranking(&idx, &opaque, Matches::All);
+    let of_segment = 1_000u64.div_ceil(64) * 8;
+    assert_eq!(
+        reported.scratch,
+        running(&opaque) + 1_024 * one + of_segment
+    );
 }
 
 /// A cancelled query stops a cut search inside its segment, with its own

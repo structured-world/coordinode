@@ -6,22 +6,22 @@
 //! segment of their current documents, scored with the index's corpus
 //! statistics so the two result sets rank on one scale.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use coordinode_core::budget::{BudgetStop, Meter, QueryCharge};
 use tantivy::query::{Bm25StatisticsProvider, BooleanQuery, Occur, Query, TermSetQuery};
 use tantivy::schema::Field;
 use tantivy::schema::document::Value as _;
-use tantivy::snippet::SnippetGenerator;
 use tantivy::tokenizer::PreTokenizedString;
 use tantivy::{
-    IndexBuilder, IndexSettings, ReloadPolicy, Searcher, SingleSegmentIndexWriter, TantivyDocument,
-    Term,
+    IndexBuilder, IndexSettings, ReloadPolicy, Searcher, SingleSegmentIndexWriter, Term,
 };
 
-use super::corpus::{Corpus, CorpusChange};
+use super::corpus::{Corpus, CorpusChange, map_bytes};
 use super::paid::{Building, PaidDirectory, PaidMemory, Preparing};
-use super::ranked::{RankedView, best_first};
+use super::passage::{self, Marked, PASSAGE};
+use super::ranked::{Ranked, RankedView, best_first};
 use super::view::{IndexView, ReadFields};
 use super::{HighlightedResult, Scope, TextSearchError};
 
@@ -104,15 +104,12 @@ impl PendingDocuments {
 
 /// Which words a search's snippets highlight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Highlight<'a> {
+pub enum Highlight {
     /// No snippets.
     Off,
-    /// The terms of the query.
+    /// The words the query asks for: those a prefix or a fuzzy word stands
+    /// for, and any other as it is.
     Query,
-    /// The words of each match within one edit of a word of this query text,
-    /// as an edit-1 fuzzy query matches them: its terms are the typed words,
-    /// not the ones it found.
-    NearWords(&'a str),
 }
 
 /// How many matches a search keeps.
@@ -197,7 +194,7 @@ impl IndexView {
         matches: Matches,
         pending: &PendingDocuments,
         exclude: Option<Scope>,
-        highlight: Highlight<'_>,
+        highlight: Highlight,
         meter: &mut M,
     ) -> Result<Vec<HighlightedResult>, TextSearchError>
     where
@@ -220,27 +217,19 @@ impl IndexView {
         // excluded scope are out already), plus the pending ones.
         // Those replaced are taken from wherever they are counted: out of
         // the index's unless superseded there already, and out of the read.
-        let mut removed = Corpus::default();
+        let mut taken = TakenOut::new(self.fields);
         if let (Some(_), Superseded::Nodes(nodes)) = (&self.corpus, &pending.superseded) {
             let replaced = pending
                 .replaced
                 .iter()
                 .filter(|id| nodes.binary_search(id).is_err());
             for node_id in nodes.iter().chain(replaced) {
-                meter.work(1)?;
-                if let Some((Some(tokens), scope)) = self.fields.live_tokens(searcher, *node_id)?
-                    && Some(scope) != exclude.filter(|s| *s != Scope::Shared)
-                {
-                    removed.add(&tokens);
-                }
+                taken.take_out(searcher, *node_id, exclude, meter)?;
             }
         }
         if let Some(read) = &pending.read.segment {
             for node_id in pending.replaced.iter() {
-                meter.work(1)?;
-                if let Some((Some(tokens), _)) = self.fields.live_tokens(read, *node_id)? {
-                    removed.add(&tokens);
-                }
+                taken.take_out(read, *node_id, None, meter)?;
             }
         }
         let base = match (&pending.superseded, &self.corpus) {
@@ -253,7 +242,7 @@ impl IndexView {
             searcher,
             body: self.fields.body,
             added: [&pending.read.added, &pending.replacement.added],
-            removed: &removed,
+            removed: &taken,
             excluded: match pending.superseded {
                 // Nothing of the index is counted.
                 Superseded::All => None,
@@ -304,14 +293,16 @@ impl IndexView {
         };
         if let Some(read) = &pending.read.segment {
             let current = current(without(&pending.replaced).into_iter().collect());
-            hits.extend(self.hits(read, &*current, matches, &statistics, highlight, meter)?);
+            let more = self.hits(read, &*current, matches, &statistics, highlight, meter)?;
+            join(&mut hits, more, meter)?;
         }
         if let Some(own) = &pending.replacement.segment {
-            hits.extend(self.hits(own, query, matches, &statistics, highlight, meter)?);
+            let more = self.hits(own, query, matches, &statistics, highlight, meter)?;
+            join(&mut hits, more, meter)?;
         }
         if pending.read.segment.is_some() || pending.replacement.segment.is_some() {
             // Each side holds its own best, so the best of all are here.
-            hits.sort_by(|a, b| best_first((a.score, a.node_id), (b.score, b.node_id)));
+            hits.sort_unstable_by(|a, b| best_first((a.score, a.node_id), (b.score, b.node_id)));
             if let Matches::Top(n) = matches {
                 hits.truncate(n);
             }
@@ -320,23 +311,48 @@ impl IndexView {
     }
 
     /// The matches of `query` in `searcher`, scored with `statistics`, each
-    /// document read and scored reported to `meter`.
+    /// document read and scored reported to `meter`, which keeps the charge
+    /// of the matches alone.
     fn hits<M: Meter>(
         &self,
         searcher: &Searcher,
         query: &dyn Query,
         matches: Matches,
         statistics: &CorpusStatistics<'_>,
-        highlight: Highlight<'_>,
+        highlight: Highlight,
         meter: &mut M,
     ) -> Result<Vec<HighlightedResult>, TextSearchError>
     where
         TextSearchError: From<M::Stop>,
     {
+        let before = meter.held();
+        let hits = self.found(searcher, query, matches, statistics, highlight, meter)?;
+        meter.settle(before, results_bytes(&hits))?;
+        Ok(hits)
+    }
+
+    fn found<M: Meter>(
+        &self,
+        searcher: &Searcher,
+        query: &dyn Query,
+        matches: Matches,
+        statistics: &CorpusStatistics<'_>,
+        highlight: Highlight,
+        meter: &mut M,
+    ) -> Result<Vec<HighlightedResult>, TextSearchError>
+    where
+        TextSearchError: From<M::Stop>,
+    {
+        let before = meter.held();
         let found = self
             .fields
             .ranked_view(searcher, statistics, None)
             .matches(query, matches, meter)?;
+        // What finding them took is gone.
+        meter.settle(
+            before,
+            (found.capacity() * core::mem::size_of::<Ranked>()) as u64,
+        )?;
         meter.scratch((found.len() * core::mem::size_of::<HighlightedResult>()) as u64)?;
         let mut hits: Vec<HighlightedResult> = found
             .iter()
@@ -349,25 +365,36 @@ impl IndexView {
         if highlight == Highlight::Off {
             return Ok(hits);
         }
-        // Only the matches kept are read, for their snippets.
-        meter.scratch((found.len() * core::mem::size_of::<TantivyDocument>()) as u64)?;
-        let mut docs = Vec::with_capacity(found.len());
-        for hit in &found {
+        let body = self.fields.body;
+        let mut marked = Marked::of_query(searcher, body, query, meter)?;
+        // For documents written without the words they were indexed with: the
+        // field's own analyzer made them.
+        let mut analyzer = None;
+        // Only the matches kept are read, for their snippets, one at a time:
+        // of each its passage alone stays.
+        let (before, marks) = (meter.held(), marked.paid());
+        let mut kept = 0;
+        for (hit, found) in hits.iter_mut().zip(&found) {
             meter.work(1)?;
-            let doc: TantivyDocument = searcher.doc(hit.address)?;
-            meter.scratch(document_bytes(&doc))?;
-            docs.push(doc);
-        }
-        let generator = match highlight {
-            Highlight::NearWords(text) => {
-                let near = self.fields.near_words(searcher, text, docs.iter());
-                SnippetGenerator::create(searcher, &near, self.fields.body)?
+            meter.scratch(PASSAGE)?;
+            let doc = self
+                .fields
+                .stored_document(searcher, found.address, meter)?;
+            if let Some(text) = doc.get_first(body).and_then(|value| value.as_str()) {
+                hit.snippet_html = match self.fields.stored_words(&doc) {
+                    Some(words) => passage::of_stored(&mut marked, words, text, meter)?,
+                    None => {
+                        let analyzer = match &mut analyzer {
+                            Some(made) => made,
+                            none => none.insert(searcher.index().tokenizer_for_field(body)?),
+                        };
+                        passage::of_analyzed(&mut marked, analyzer, text, meter)?
+                    }
+                };
+                kept += hit.snippet_html.capacity() as u64;
             }
-            _ => SnippetGenerator::create(searcher, query, self.fields.body)?,
-        };
-        for (hit, doc) in hits.iter_mut().zip(&docs) {
-            meter.work(1)?;
-            hit.snippet_html = generator.snippet_from_doc(doc).to_html();
+            drop(doc);
+            meter.settle(before, kept + marked.paid() - marks)?;
         }
         Ok(hits)
     }
@@ -386,88 +413,144 @@ impl ReadFields {
         RankedView {
             searcher,
             statistics,
-            node_id: self.node_id,
             body: self.body,
             born_by,
         }
     }
-
-    /// A query of the words in `docs`, as the body's analyzer reads them,
-    /// within one edit of a word of `text`: what a snippet highlights for an
-    /// edit-1 fuzzy search of `text`. Bounded by the matches being shown.
-    fn near_words<'d>(
-        &self,
-        searcher: &Searcher,
-        text: &str,
-        docs: impl Iterator<Item = &'d TantivyDocument>,
-    ) -> BooleanQuery {
-        let typed: Vec<String> = text
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .map(str::to_lowercase)
-            .collect();
-        let mut near = std::collections::BTreeSet::new();
-        if let Ok(mut analyzer) = searcher.index().tokenizer_for_field(self.body) {
-            for doc in docs {
-                for value in doc.get_all(self.body) {
-                    let Some(body) = value.as_str() else { continue };
-                    let mut stream = analyzer.token_stream(body);
-                    while let Some(token) = stream.next() {
-                        if typed.iter().any(|w| within_one_edit(w, &token.text)) {
-                            near.insert(token.text.clone());
-                        }
-                    }
-                }
-            }
-        }
-        BooleanQuery::new(
-            near.into_iter()
-                .map(|word| {
-                    let term = Term::from_field_text(self.body, &word);
-                    let query: Box<dyn Query> = Box::new(tantivy::query::TermQuery::new(
-                        term,
-                        tantivy::schema::IndexRecordOption::Basic,
-                    ));
-                    (Occur::Should, query)
-                })
-                .collect(),
-        )
-    }
 }
 
-/// Whether `a` becomes `b` by at most one insertion, deletion, substitution
-/// or swap of two adjacent characters: the edit-1 distance a fuzzy term
-/// query matches with transpositions counted as one edit.
-fn within_one_edit(a: &str, b: &str) -> bool {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let (short, long) = if a.len() <= b.len() {
-        (&a, &b)
-    } else {
-        (&b, &a)
-    };
-    if long.len() - short.len() > 1 {
-        return false;
+/// What `hits` hold, for the meter that pays for them.
+pub(super) fn results_bytes(hits: &Vec<HighlightedResult>) -> u64 {
+    let snippets: usize = hits.iter().map(|hit| hit.snippet_html.capacity()).sum();
+    (hits.capacity() * core::mem::size_of::<HighlightedResult>() + snippets) as u64
+}
+
+/// Append `more` to `hits`, the longer list paid before it is made.
+fn join<M: Meter>(
+    hits: &mut Vec<HighlightedResult>,
+    more: Vec<HighlightedResult>,
+    meter: &mut M,
+) -> Result<(), M::Stop> {
+    if hits.is_empty() {
+        *hits = more;
+        return Ok(());
     }
-    let common = short
-        .iter()
-        .zip(long.iter())
-        .take_while(|(x, y)| x == y)
-        .count();
-    if common == long.len() {
-        return true;
+    let joined = hits.len() + more.len();
+    if joined > hits.capacity() {
+        meter.scratch((joined * core::mem::size_of::<HighlightedResult>()) as u64)?;
+        hits.reserve_exact(more.len());
     }
-    if short.len() == long.len() {
-        // A substitution at `common`, or a swap of `common` and the next.
-        let rest_equal = |from: usize| short[from..] == long[from..];
-        return rest_equal(common + 1)
-            || (common + 1 < short.len()
-                && short[common] == long[common + 1]
-                && short[common + 1] == long[common]
-                && rest_equal(common + 2));
+    hits.extend(more);
+    Ok(())
+}
+
+/// The documents a search reads anew, counted to be taken out of the corpus it
+/// scores against, with what the counts take of the search's memory.
+struct TakenOut {
+    fields: ReadFields,
+    docs: u64,
+    tokens: u64,
+    terms: HashMap<String, Holders>,
+    /// Bytes reserved for the table of `terms`.
+    table: u64,
+    /// Bytes reserved for the text of `terms`, and how many are left.
+    text: u64,
+    room: u64,
+}
+
+/// How many of the documents counted hold a term.
+struct Holders {
+    docs: u64,
+    /// The last of them, by its place among those counted: a term repeated
+    /// in it is not counted again.
+    last: u64,
+}
+
+impl TakenOut {
+    fn new(fields: ReadFields) -> Self {
+        Self {
+            fields,
+            docs: 0,
+            tokens: 0,
+            terms: HashMap::new(),
+            table: 0,
+            text: 0,
+            room: 0,
+        }
     }
-    // One character of the longer word inserted at `common`.
-    short[common..] == long[common + 1..]
+
+    /// How many of the documents counted hold `term`.
+    fn count(&self, term: &str) -> u64 {
+        self.terms.get(term).map_or(0, |held| held.docs)
+    }
+
+    /// Count `node_id`'s document in `searcher`, unless it is of the scope
+    /// `exclude`, which is counted apart. Its words are read once, from where
+    /// they are stored, each a unit of the meter's work; only a term new to
+    /// the counts is copied.
+    fn take_out<M: Meter>(
+        &mut self,
+        searcher: &Searcher,
+        node_id: u64,
+        exclude: Option<Scope>,
+        meter: &mut M,
+    ) -> Result<(), TextSearchError>
+    where
+        TextSearchError: From<M::Stop>,
+    {
+        meter.work(1)?;
+        let (held, counts) = (meter.held(), self.table + self.text);
+        if let Some((document, scope)) = self.fields.paid_live_document(searcher, node_id, meter)?
+            && Some(scope) != exclude.filter(|s| *s != Scope::Shared)
+            && let Some(words) = self.fields.stored_words(&document)
+        {
+            self.docs += 1;
+            for word in words {
+                meter.work(1)?;
+                let (word, _) = word?;
+                self.tokens += 1;
+                if let Some(holders) = self.terms.get_mut(word) {
+                    if holders.last != self.docs {
+                        holders.docs += 1;
+                        holders.last = self.docs;
+                    }
+                    continue;
+                }
+                self.make_room(word.len() as u64, meter)?;
+                let first = Holders {
+                    docs: 1,
+                    last: self.docs,
+                };
+                self.terms.insert(word.to_owned(), first);
+            }
+        }
+        // The document is gone, what it added to the counts stays.
+        meter.settle(held, self.table + self.text - counts)?;
+        Ok(())
+    }
+
+    /// Reserve what one more term of `len` bytes takes: its text by the
+    /// portion, so a word is not a change of the budget each, and the larger
+    /// table beside the one it replaces when that is full.
+    fn make_room<M: Meter>(&mut self, len: u64, meter: &mut M) -> Result<(), M::Stop> {
+        const PORTION: u64 = 4 << 10;
+        if self.room < len {
+            let more = len.max(PORTION);
+            meter.scratch(more)?;
+            self.text += more;
+            self.room += more;
+        }
+        self.room -= len;
+        if self.terms.len() == self.terms.capacity() {
+            let larger = map_bytes::<(String, Holders)>(self.terms.len() + 1);
+            let held = meter.held();
+            meter.scratch(larger)?;
+            self.terms.reserve(1);
+            meter.settle(held, larger - self.table)?;
+            self.table = larger;
+        }
+        Ok(())
+    }
 }
 
 /// What a search's corpus starts from before the pending documents change it.
@@ -489,7 +572,7 @@ struct CorpusStatistics<'a> {
     body: Field,
     /// The documents read and those replacing some of them.
     added: [&'a Corpus; 2],
-    removed: &'a Corpus,
+    removed: &'a TakenOut,
     /// The documents of the scope the search leaves out, counted apart.
     excluded: Option<&'a Corpus>,
 }
@@ -551,22 +634,6 @@ impl Bm25StatisticsProvider for CorpusStatistics<'_> {
             Base::Nothing => 0,
         };
         let excluded = self.excluded.map_or(0, count);
-        self.combine(base, self.added(count), count(self.removed) + excluded)
+        self.combine(base, self.added(count), self.removed.count(text) + excluded)
     }
-}
-
-/// What a stored document holds, for the scratch a search keeps it in.
-fn document_bytes(doc: &TantivyDocument) -> u64 {
-    use tantivy::schema::OwnedValue;
-    doc.field_values()
-        .map(|(_, value)| {
-            let owned: OwnedValue = value.into();
-            let payload = match &owned {
-                OwnedValue::Str(text) => text.len(),
-                OwnedValue::Bytes(bytes) => bytes.len(),
-                _ => 0,
-            };
-            (core::mem::size_of::<OwnedValue>() + payload) as u64
-        })
-        .sum()
 }

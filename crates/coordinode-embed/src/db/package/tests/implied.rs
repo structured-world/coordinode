@@ -18,7 +18,7 @@ use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
 use coordinode_storage::engine::catalog_trace::CatalogWork;
 use coordinode_storage::engine::partition::Partition;
 
-use super::super::{Existing, Published, StagedPackage};
+use super::super::{Declarations, Existing, Published, StagedPackage};
 use super::{WAIT, occupy_the_only_seat, open, user_named};
 use crate::db::package::{Intent, LabelDeclaration, SchemaPackage, SchemaPublication};
 use crate::db::{Database, DatabaseError};
@@ -110,9 +110,10 @@ fn staged<'a>(
     let staged = db
         .stage_declarations(
             &mut txn,
-            vec![(schema.clone(), Existing::Refuse)],
-            Vec::new(),
-            Vec::new(),
+            &Declarations {
+                labels: vec![(schema.clone(), Existing::Refuse)],
+                ..Declarations::default()
+            },
         )
         .unwrap_or_else(|_| panic!("{} is not admitted", schema.name));
     (txn, staged)
@@ -291,9 +292,10 @@ fn implications_still_being_proved_close_no_cycle() {
         let staged = db
             .stage_declarations(
                 &mut txn,
-                vec![(schema, intent.into())],
-                Vec::new(),
-                Vec::new(),
+                &Declarations {
+                    labels: vec![(schema, intent.into())],
+                    ..Declarations::default()
+                },
             )
             .unwrap_or_else(|_| panic!("{child} sees nothing of the other"));
         (txn, staged)

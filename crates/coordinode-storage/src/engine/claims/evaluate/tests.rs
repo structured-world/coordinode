@@ -479,22 +479,67 @@ fn an_endpoint_claim_reads_the_shard_the_engine_holds() {
 
 /// A node of a temporal label exists only as versions under the per-version
 /// key. Reading the plain row alone would call it dead and refuse every edge
-/// attached to it.
+/// attached to it. Here the plain row goes after the attempt's view, so that
+/// the versions decide: those the attempt writes of this node and those
+/// stored, not the ones it writes of another. One that cannot be read decides
+/// nothing.
+/// Bug prevented: a stored version that failed to read was passed over, and
+/// the node called destroyed.
 #[test]
 fn an_endpoint_claim_sees_a_node_stored_as_versions() {
+    use coordinode_core::graph::node::{encode_node_key, encode_temporal_node_key};
     let (engine, _d) = engine();
+    let shard = engine.node_shard();
+    let plain = encode_node_key(shard, node(8));
+    engine
+        .put(Partition::Node, &plain, b"record")
+        .expect("put the row");
+    let view = engine.snapshot();
+    engine
+        .delete(Partition::Node, &plain)
+        .expect("delete the row");
+
     let claim = Claim::new(
         ClaimScope::Node(node(8)),
         ClaimPredicate::EndpointAlive,
         GEN,
     );
-    let versioned =
-        coordinode_core::graph::node::encode_temporal_node_key(engine.node_shard(), node(8), 1_700);
-    engine
-        .put(Partition::NodeHistory, &versioned, b"record")
-        .expect("put");
+    let version_of = |id| encode_temporal_node_key(shard, node(id), 1_700);
+    let writing = |versions: &[(u64, Option<&[u8]>)]| {
+        let staged = versions.iter().map(|(id, value)| {
+            let key = (Partition::NodeHistory, version_of(*id));
+            (key, value.map(<[u8]>::to_vec))
+        });
+        evaluate(&engine, &claim, &[], &staged.collect(), view)
+    };
+
+    assert_eq!(writing(&[]).expect("evaluate"), Verdict::Broken);
+    // The nodes around this one, whose versions stand before and after its
+    // own, and a version of its own that the attempt takes away.
+    let others: [(u64, Option<&[u8]>); 3] = [(7, Some(b"record")), (8, None), (9, Some(b"record"))];
     assert_eq!(
-        decide(&engine, &claim, &[]),
+        writing(&others).expect("evaluate"),
+        Verdict::Broken,
+        "a version of another node is not this one"
+    );
+    assert_eq!(
+        writing(&[(8, Some(b"record"))]).expect("evaluate"),
+        Verdict::Holds,
+        "the attempt writes a version of the node"
+    );
+
+    let stored = version_of(8);
+    engine
+        .make_unreadable(Partition::NodeHistory, &stored)
+        .expect("damage");
+    let undecided = writing(&[]);
+    assert!(undecided.is_err(), "{undecided:?}");
+
+    engine
+        .put(Partition::NodeHistory, &stored, b"record")
+        .expect("put the version");
+    assert_eq!(
+        writing(&[]).expect("evaluate"),
         Verdict::Holds,
         "a version of the node is the node"
     );
@@ -1035,6 +1080,321 @@ fn a_candidate_holds_only_the_nodes_the_attempt_writes() {
     schema.take_candidate();
     store_label_schema(&engine, &schema);
     assert_eq!(decide_with(&points), Verdict::Holds);
+}
+
+/// A node written whole and changed by a delta in one attempt is judged once,
+/// as both leave it: a delta that breaks the candidate is not passed over, and
+/// one that mends the record is not ignored. So is a stored node the attempt
+/// changes by a delta alone.
+#[test]
+fn a_candidate_judges_a_written_node_with_its_deltas() {
+    use coordinode_core::graph::doc_delta::{DocDelta, PathTarget};
+    use coordinode_core::graph::node::{NodeRecord, encode_node_key};
+    use coordinode_core::graph::types::Value;
+    use coordinode_core::index::identity::GenerationId;
+    use coordinode_core::schema::definition::{LabelCandidate, LabelSchema, SchemaMode};
+
+    let (engine, _d) = engine();
+    let mut schema = LabelSchema::new_node_id("Doc");
+    schema.set_mode(SchemaMode::Flexible);
+    schema.set_candidate(LabelCandidate {
+        properties: std::collections::BTreeMap::new(),
+        mode: SchemaMode::Strict,
+        implies: None,
+        operation: GenerationId::from_raw(7),
+    });
+    store_label_schema(&engine, &schema);
+    let claim = schema_claim(
+        "Doc",
+        ClaimPredicate::CandidateAdmits {
+            revision: schema.schema_revision,
+        },
+    );
+    let key = encode_node_key(0, node(1));
+    let bare = NodeRecord::with_labels(ids(&engine, &["Doc"]));
+    let mut loose = bare.clone();
+    loose.set_extra("x", Value::Int(1));
+    let bare = bare.to_msgpack().expect("encode");
+    let loose = loose.to_msgpack().expect("encode");
+    let adds = DocDelta::SetProperty {
+        target: PathTarget::Extra,
+        key: Some("x".to_string()),
+        value: Value::Int(1),
+    };
+    let removes = DocDelta::RemoveProperty {
+        target: PathTarget::Extra,
+        key: Some("x".to_string()),
+    };
+    let decide_with = |written: Option<&Vec<u8>>, delta: &DocDelta| {
+        let points: BTreeMap<_, _> = written
+            .map(|record| ((Partition::Node, key.clone()), Some(record.clone())))
+            .into_iter()
+            .collect();
+        let mut deltas = NodeDeltas::default();
+        deltas.push(key.clone(), delta.encode().expect("encode"));
+        Evaluation::new(&engine, &[], &points, engine.snapshot())
+            .with_node_deltas(&deltas)
+            .decide(&claim)
+            .expect("decide")
+    };
+    let refused = |verdict: Verdict| {
+        assert!(
+            matches!(&verdict, Verdict::Violates(v)
+                if v.node == node(1) && v.reason.contains('x')),
+            "{verdict:?}"
+        );
+    };
+
+    refused(decide_with(Some(&bare), &adds));
+    assert_eq!(decide_with(Some(&loose), &removes), Verdict::Holds);
+
+    let store = |record: &[u8]| engine.put(Partition::Node, &key, record).expect("node");
+    store(&bare);
+    refused(decide_with(None, &adds));
+    store(&loose);
+    assert_eq!(decide_with(None, &removes), Verdict::Holds);
+}
+
+/// Judging the stored nodes against a definition takes one record at a time
+/// from the budget, and the name of a property once for all of them: exactly
+/// what it takes is enough, and one byte less refuses before an answer.
+#[test]
+fn stored_nodes_are_judged_within_the_budget() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    use coordinode_core::graph::intern::field_id_key;
+    use coordinode_core::graph::node::{NodeRecord, encode_node_key};
+    use coordinode_core::graph::types::Value;
+    use coordinode_core::schema::definition::{LabelSchema, PropertyDef, PropertyType, SchemaMode};
+
+    const TEXT: usize = 1 << 20;
+    const NAME: usize = 100_000;
+    const FIELD: u32 = 70;
+
+    let (engine, _d) = engine();
+    let name = "n".repeat(NAME);
+    engine
+        .put(Partition::Schema, &field_id_key(FIELD), name.as_bytes())
+        .expect("name of the property");
+    let mut schema = LabelSchema::new_node_id("Doc");
+    schema.set_mode(SchemaMode::Strict);
+    schema.add_property(PropertyDef::new(name, PropertyType::String));
+    for id in [1, 2] {
+        let mut record = NodeRecord::with_labels(ids(&engine, &["Doc"]));
+        record.set(FIELD, Value::String("t".repeat(TEXT)));
+        engine
+            .put(
+                Partition::Node,
+                &encode_node_key(0, node(id)),
+                &record.to_msgpack().expect("encode"),
+            )
+            .expect("node");
+    }
+    let nothing_staged = BTreeMap::new();
+    let judged = |budget: &QueryBudget| {
+        first_label_schema_violation(&engine, &schema, &nothing_staged, Some(budget))
+    };
+
+    let wide = QueryBudget::new(u64::MAX);
+    assert_eq!(judged(&wide).expect("judge"), None);
+    let taken = wide.memory_peak();
+    assert_eq!(wide.memory_used(), 0, "all of it is given back");
+    assert!(
+        taken >= (TEXT + NAME) as u64,
+        "{taken}: a record and the name"
+    );
+    assert!(taken < 2 * TEXT as u64, "{taken}: one record at a time");
+
+    let enough = QueryBudget::new(taken);
+    assert_eq!(judged(&enough).expect("judge"), None);
+    let short = QueryBudget::new(taken - 1);
+    let refused = judged(&short);
+    assert!(
+        matches!(
+            &refused,
+            Err(StorageError::Budget(BudgetStop::Memory { .. }))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(short.memory_used(), 0, "a refusal keeps nothing");
+}
+
+/// Of a node that does not carry the label only its labels are read: a body
+/// that would not decode stops nothing and is not paid for. A cancelled
+/// statement still ends while it passes over such nodes.
+#[test]
+fn a_node_of_another_label_costs_its_labels_alone() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    use coordinode_core::graph::node::{NodeRecord, encode_node_key};
+    use coordinode_core::graph::types::Value;
+    use coordinode_core::schema::definition::{LabelSchema, SchemaMode};
+
+    const TEXT: usize = 2 << 20;
+
+    let (engine, _d) = engine();
+    bind(&engine, "Doc");
+    let mut schema = LabelSchema::new_node_id("Doc");
+    schema.set_mode(SchemaMode::Strict);
+    let mut other = NodeRecord::with_labels(ids(&engine, &["Other"]));
+    other.set_extra("x", Value::String("t".repeat(TEXT)));
+    let mut torn = other.to_msgpack().expect("encode");
+    torn.pop();
+    assert!(NodeRecord::from_msgpack(&torn).is_err(), "the body is torn");
+    engine
+        .put(Partition::Node, &encode_node_key(0, node(1)), &torn)
+        .expect("node");
+    let nothing_staged = BTreeMap::new();
+    let judged = |budget: &QueryBudget| {
+        first_label_schema_violation(&engine, &schema, &nothing_staged, Some(budget))
+    };
+
+    let budget = QueryBudget::new(u64::MAX);
+    assert_eq!(judged(&budget).expect("judge"), None);
+    assert!(budget.memory_peak() < TEXT as u64 / 100);
+
+    let cancelled = QueryBudget::new(u64::MAX);
+    cancelled.cancel();
+    let stopped = judged(&cancelled);
+    assert!(
+        matches!(&stopped, Err(StorageError::Budget(BudgetStop::Cancelled))),
+        "{stopped:?}"
+    );
+}
+
+/// A cancelled statement ends while it passes over elements that are no rows
+/// to read: the copies of temporal nodes, the stored rows its own writes
+/// replace, and its own removals. One batch of them stands before a row that
+/// does not decode, so a pass that heard of the cancellation only at the rows
+/// it reads would report that row instead.
+#[test]
+fn a_cancelled_pass_ends_among_the_elements_it_passes_over() {
+    use coordinode_core::budget::{BudgetStop, CHECK_EVERY, QueryBudget};
+    use coordinode_core::graph::node::{NodeRecord, encode_node_key, encode_temporal_node_key};
+    use coordinode_core::graph::node_history::NodeCopy;
+    use coordinode_core::schema::definition::{LabelSchema, SchemaMode};
+
+    let torn = || vec![0xC1];
+    let first = |engine: &StorageEngine, points: &BTreeMap<_, _>, budget: &QueryBudget| {
+        let mut schema = LabelSchema::new_node_id("Doc");
+        schema.set_mode(SchemaMode::Strict);
+        let typed = first_node_typed_by(engine, &[bind(engine, "Doc")], points, Some(budget));
+        let broken = first_label_schema_violation(engine, &schema, points, Some(budget));
+        [typed.map(|_| ()), broken.map(|_| ())]
+    };
+    let ends_among_them = |engine: &StorageEngine, points: &BTreeMap<_, _>, what: &str| {
+        // The torn row is reached, by a pass nothing stops.
+        for read in first(engine, points, &QueryBudget::new(u64::MAX)) {
+            assert!(
+                matches!(&read, Err(StorageError::Serialization(_))),
+                "{what}: {read:?}"
+            );
+        }
+        let cancelled = QueryBudget::new(u64::MAX);
+        cancelled.cancel();
+        for stopped in first(engine, points, &cancelled) {
+            assert!(
+                matches!(&stopped, Err(StorageError::Budget(BudgetStop::Cancelled))),
+                "{what}: {stopped:?}"
+            );
+        }
+        assert_eq!(cancelled.memory_used(), 0, "{what}: nothing is kept");
+    };
+
+    let nothing_staged = BTreeMap::new();
+    let state = |engine: &StorageEngine| {
+        NodeRecord::with_labels(ids(engine, &["Other"]))
+            .to_msgpack()
+            .expect("encode")
+    };
+
+    // Copies, with the first row of the timeline behind them.
+    let (copies, _d) = engine();
+    let copy = NodeCopy {
+        from: Some(1),
+        until: None,
+        base: 1,
+        revision: 1,
+        record: state(&copies),
+    }
+    .encode();
+    for id in 1..=CHECK_EVERY {
+        copies
+            .put(Partition::Node, &encode_node_key(0, node(id)), &copy)
+            .expect("copy");
+    }
+    copies
+        .put(
+            Partition::NodeHistory,
+            &encode_temporal_node_key(0, node(1), 1),
+            &torn(),
+        )
+        .expect("version");
+    ends_among_them(&copies, &nothing_staged, "copies");
+
+    // Stored rows the attempt removes, with a stored one it leaves behind.
+    let (replaced, _d) = engine();
+    let mut removals = BTreeMap::new();
+    let row = state(&replaced);
+    for id in 1..=CHECK_EVERY {
+        let key = encode_node_key(0, node(id));
+        replaced.put(Partition::Node, &key, &row).expect("row");
+        removals.insert((Partition::Node, key), None);
+    }
+    let behind = encode_node_key(0, node(CHECK_EVERY + 1));
+    replaced
+        .put(Partition::Node, &behind, &torn())
+        .expect("row behind");
+    ends_among_them(&replaced, &removals, "replaced rows");
+
+    // Removals of nothing stored, with a staged row behind them.
+    let (removed, _d) = engine();
+    removals.insert((Partition::Node, behind), Some(torn()));
+    ends_among_them(&removed, &removals, "removals");
+}
+
+/// The nodes an attempt writes are judged against a candidate in a pass that
+/// ends with its statement among the removals the attempt makes, before the
+/// written row behind them.
+#[test]
+fn a_cancelled_attempt_ends_among_its_removals() {
+    use coordinode_core::budget::{BudgetStop, CHECK_EVERY, QueryBudget};
+    use coordinode_core::graph::node::encode_node_key;
+    use coordinode_core::index::identity::GenerationId;
+    use coordinode_core::schema::definition::{LabelCandidate, LabelSchema, SchemaMode};
+
+    let (engine, _d) = engine();
+    let mut schema = LabelSchema::new_node_id("Doc");
+    schema.set_mode(SchemaMode::Flexible);
+    schema.set_candidate(LabelCandidate {
+        properties: BTreeMap::new(),
+        mode: SchemaMode::Strict,
+        implies: None,
+        operation: GenerationId::from_raw(7),
+    });
+    store_label_schema(&engine, &schema);
+    let mut points: BTreeMap<_, _> = (1..=CHECK_EVERY)
+        .map(|id| ((Partition::Node, encode_node_key(0, node(id))), None))
+        .collect();
+    points.insert(
+        (Partition::Node, encode_node_key(0, node(CHECK_EVERY + 1))),
+        Some(vec![0xC1]),
+    );
+    let revision = schema.schema_revision;
+    let judged = |budget: &QueryBudget| {
+        candidate_admits_written_nodes(&engine, "Doc", revision, &points, None, Some(budget))
+    };
+
+    let reached = judged(&QueryBudget::new(u64::MAX));
+    assert!(
+        matches!(&reached, Err(StorageError::Serialization(_))),
+        "{reached:?}"
+    );
+    let cancelled = QueryBudget::new(u64::MAX);
+    cancelled.cancel();
+    let stopped = judged(&cancelled);
+    assert!(
+        matches!(&stopped, Err(StorageError::Budget(BudgetStop::Cancelled))),
+        "{stopped:?}"
+    );
 }
 
 /// The record that `child` directly implies `parent`, as an attempt declaring
@@ -2087,6 +2447,7 @@ fn staged_writes_for_another_scope_are_ignored() {
 
 mod unique_while_building {
     use super::*;
+    use coordinode_core::graph::doc_delta::{DocDelta, PathTarget};
     use coordinode_core::graph::node::{NodeRecord, encode_node_key};
     use coordinode_core::graph::types::Value;
     use coordinode_core::index::derive::{IndexInterpretation, KEY_CODEC, PropertyRef, tuples};
@@ -2162,8 +2523,12 @@ mod unique_while_building {
         points: &BTreeMap<(Partition, Vec<u8>), Option<Vec<u8>>>,
         deltas: &[(Vec<u8>, Vec<u8>)],
     ) -> Verdict {
+        let mut staged = crate::engine::node_deltas::NodeDeltas::default();
+        for (key, operand) in deltas {
+            staged.push(key.clone(), operand.clone());
+        }
         Evaluation::new(engine, &[], points, engine.snapshot())
-            .with_node_deltas(deltas)
+            .with_node_deltas(&staged)
             .decide(claim)
             .expect("decide")
     }
@@ -2314,39 +2679,324 @@ mod unique_while_building {
         ));
     }
 
-    /// Rows the attempt deletes or rewrites are judged as it leaves them, and
-    /// rows it changes through document deltas are left to the entries it
-    /// maintained for them, not to their committed bytes.
+    /// The operand setting the property `field` to `value`.
+    fn set(field: u32, value: Value) -> Vec<u8> {
+        DocDelta::SetProperty {
+            target: PathTarget::PropField(field),
+            key: None,
+            value,
+        }
+        .encode()
+        .expect("encode")
+    }
+
+    /// Rows the attempt deletes, rewrites or changes by a delta are judged as
+    /// it leaves them. Bug prevented: a row with any delta was passed over, so
+    /// a value it kept, with its entry lost, was free for another node.
     #[test]
     fn rows_the_attempt_changes_are_judged_by_its_post_state() {
+        const TURN: u32 = 8;
         let (engine, _d) = engine();
-        store(&engine, 1, "User", email("a@x"));
-        store(&engine, 3, "User", email("c@x"));
-        store(&engine, 5, "User", email("e@x"));
+        for (id, value) in [(1, "a@x"), (3, "c@x"), (5, "e@x"), (6, "g@x")] {
+            store(&engine, id, "User", email(value));
+        }
         let mut points = BTreeMap::new();
         points.insert((Partition::Node, encode_node_key(SHARD, node(1))), None);
         points.insert(
             (Partition::Node, encode_node_key(SHARD, node(3))),
             Some(record(&engine, "User", email("d@x"))),
         );
-        let deltas = vec![(encode_node_key(SHARD, node(5)), Vec::new())];
+        let deltas = vec![
+            (encode_node_key(SHARD, node(5)), set(EMAIL, email("f@x"))),
+            (encode_node_key(SHARD, node(6)), set(TURN, Value::Int(9))),
+        ];
 
-        for value in ["a@x", "c@x", "e@x"] {
-            assert_eq!(
-                decide_with(
-                    &engine,
-                    &claim(9, email(value), None, 1_000),
-                    &points,
-                    &deltas
-                ),
+        for (value, holder) in [
+            ("a@x", None),
+            ("c@x", None),
+            ("d@x", Some(3)),
+            ("e@x", None),
+            ("f@x", Some(5)),
+            ("g@x", Some(6)),
+        ] {
+            let claim = claim(9, email(value), None, 1_000);
+            let expected = holder.map_or(Verdict::Holds, |holder| Verdict::HeldBy {
+                holder: node(holder),
+                values: vec![email(value)],
+            });
+            let decided = decide_with(&engine, &claim, &points, &deltas);
+            assert_eq!(decided, expected, "{value}");
+        }
+    }
+
+    /// A node takes a value over the times the attempt leaves it holding it,
+    /// however its rows are written: a version changed by a delta alone meets
+    /// a stored holder only where their times do, as a value it gave up again
+    /// meets nobody. Bug prevented: a taker written through a delta was held
+    /// to every instant, a false duplicate beside a holder it only touches.
+    #[test]
+    fn a_taker_is_judged_by_the_times_it_is_left_holding_the_value() {
+        use coordinode_core::graph::node::encode_temporal_node_key;
+        use coordinode_core::txn::invariant::OwnerTimeline;
+        const VALID_TO: u32 = 90;
+        const DELETED: u32 = 91;
+        let (engine, _d) = engine();
+        let version = |value: &str, valid_to: Option<i64>| {
+            let mut record = NodeRecord::new(bind(&engine, "User"));
+            record.set(EMAIL, email(value));
+            if let Some(end) = valid_to {
+                record.set(VALID_TO, Value::Int(end));
+            }
+            record.to_msgpack().expect("encode")
+        };
+        let key = |id: u64, from: i64| encode_temporal_node_key(SHARD, node(id), from);
+        for (key, bytes) in [
+            (key(1, 10), version("a@x", Some(20))),
+            (key(2, 20), version("free@x", None)),
+            (key(4, 19), version("free@x", None)),
+        ] {
+            engine
+                .put(Partition::NodeHistory, &key, &bytes)
+                .expect("a version");
+        }
+        let taking = |claimant: u64| {
+            let mut claim = claim(claimant, email("a@x"), None, 1_000);
+            if let ClaimPredicate::UniqueHolder { timeline, .. } = &mut claim.predicate {
+                *timeline = Some(OwnerTimeline {
+                    shard_id: SHARD,
+                    valid_to: Some(VALID_TO),
+                    deleted: Some(DELETED),
+                });
+            }
+            claim
+        };
+        let held = Verdict::HeldBy {
+            holder: node(1),
+            values: vec![email("a@x")],
+        };
+        let takes = || set(EMAIL, email("a@x"));
+        let none = BTreeMap::new();
+        for (case, claimant, points, deltas, expected) in [
+            (
+                "from where the holder ends",
+                2,
+                none.clone(),
+                vec![(key(2, 20), takes())],
                 Verdict::Holds,
-                "{value}"
+            ),
+            (
+                "one instant of overlap",
+                4,
+                none.clone(),
+                vec![(key(4, 19), takes())],
+                held.clone(),
+            ),
+            (
+                "made a deletion by a second delta",
+                4,
+                none.clone(),
+                vec![
+                    (key(4, 19), takes()),
+                    (key(4, 19), set(DELETED, Value::Bool(true))),
+                ],
+                Verdict::Holds,
+            ),
+            (
+                "taken and given up again",
+                4,
+                none.clone(),
+                vec![
+                    (key(4, 19), takes()),
+                    (key(4, 19), set(EMAIL, email("other@x"))),
+                ],
+                Verdict::Holds,
+            ),
+            (
+                "written whole, then moved onto the value by a delta",
+                7,
+                BTreeMap::from([(
+                    (Partition::NodeHistory, key(7, 15)),
+                    Some(version("free@x", None)),
+                )]),
+                vec![(key(7, 15), takes())],
+                held.clone(),
+            ),
+            // The value is not in the index without the label.
+            (
+                "taken, and the label lost",
+                4,
+                BTreeMap::from([(
+                    (Partition::NodeHistory, key(4, 19)),
+                    Some(record(&engine, "Admin", email("a@x"))),
+                )]),
+                Vec::new(),
+                Verdict::Holds,
+            ),
+            // Nothing written tells when it holds the value.
+            ("no row of its own", 7, none, Vec::new(), held),
+        ] {
+            assert_eq!(
+                decide_with(&engine, &taking(claimant), &points, &deltas),
+                expected,
+                "{case}"
             );
         }
+    }
+
+    /// Two nodes the attempt gives one value over times that only meet are
+    /// both held against the stored one. Bug prevented: the last to take it
+    /// stood for all, and the other's overlap was not looked for.
+    #[test]
+    fn every_taker_of_a_value_is_held_against_its_holder() {
+        use coordinode_core::graph::node::encode_temporal_node_key;
+        use coordinode_core::txn::invariant::OwnerTimeline;
+        const VALID_TO: u32 = 90;
+        let (engine, _d) = engine();
+        let version = |valid_to: i64| {
+            let mut record = NodeRecord::new(bind(&engine, "User"));
+            record.set(EMAIL, email("a@x"));
+            record.set(VALID_TO, Value::Int(valid_to));
+            record.to_msgpack().expect("encode")
+        };
+        let key = |id: u64, from: i64| encode_temporal_node_key(SHARD, node(id), from);
+        engine
+            .put(Partition::NodeHistory, &key(1, 10), &version(20))
+            .expect("a version");
+        let known = OwnerTimeline {
+            shard_id: SHARD,
+            valid_to: Some(VALID_TO),
+            deleted: None,
+        };
+        let ClaimPredicate::UniqueHolder {
+            uncovered: Some(source),
+            ..
+        } = claim(2, email("a@x"), None, 1_000).predicate
+        else {
+            unreachable!("made above");
+        };
+        let tuple = tuples(&[email("a@x")]).expect("a tuple").remove(0);
+        for (spans, held) in [
+            ([(2, 15, 30), (3, 30, 40)], true),
+            ([(2, 30, 40), (3, 15, 30)], true),
+            ([(2, 20, 30), (3, 30, 40)], false),
+        ] {
+            let points = spans
+                .iter()
+                .map(|&(id, from, to)| {
+                    let row = (Partition::NodeHistory, key(id, from));
+                    (row, Some(version(to)))
+                })
+                .collect();
+            let budget = QueryBudget::new(1 << 20);
+            let mut paid = budget.empty_charge();
+            let mut wanted = WantedValues::default();
+            for (id, _, _) in spans {
+                wanted.add(&tuple, node(id), &mut paid).expect("room");
+            }
+            let staged = Staged {
+                points: &points,
+                deltas: None,
+            };
+            let verdict =
+                uncovered_holders(&engine, wanted, (&source, Some(&known)), staged, &budget)
+                    .expect("decided");
+            let by = matches!(verdict, Verdict::HeldBy { holder, .. } if holder == node(1));
+            assert_eq!(by, held, "{spans:?}: {verdict:?}");
+            drop(paid);
+            assert_eq!(budget.memory_used(), 0, "{spans:?}");
+        }
+    }
+
+    /// The tables values are gathered in by index generation are paid for as
+    /// they stand at their largest, the one moved from beside the new one, and
+    /// a value of a generation known already pays for no other group. Bug
+    /// prevented: the table of the generations was made with nothing charged.
+    #[test]
+    fn values_of_many_indexes_are_paid_for_with_their_tables() {
+        // The bytes of a table with room for `capacity` slots of `T`.
+        fn table<T>(capacity: usize) -> u64 {
+            let buckets = if capacity < 4 { 4 } else { capacity / 7 * 8 };
+            (buckets * (core::mem::size_of::<T>() + 1) + 16) as u64
+        }
+        type Group<'a> = (GenerationId, WantedOf<'a>);
+        type Value<'a> = (&'a [u8], smallvec::SmallVec<[Taker; 1]>);
+        let claims: Vec<Claim> = (0..200)
+            .map(|at| {
+                let mut claim = claim(2, email("a@x"), None, 1_000);
+                if let ClaimScope::UniqueValue { generation, .. } = &mut claim.scope {
+                    *generation = GenerationId::from_raw(at);
+                }
+                claim
+            })
+            .collect();
+        for count in 1..=claims.len() {
+            let budget = QueryBudget::new(1 << 20);
+            let mut held = budget.empty_charge();
+            let groups = wanted_by_generation(&claims[..count], &mut held).expect("room");
+            assert_eq!(groups.len(), count);
+            let capacity = groups.capacity();
+            let before = if capacity < 4 {
+                0
+            } else {
+                table::<Group<'_>>(capacity / 2)
+            };
+            let values = groups
+                .values()
+                .map(|(_, _, wanted)| wanted.takers.capacity());
+            let made =
+                table::<Group<'_>>(capacity) + before + values.map(table::<Value<'_>>).sum::<u64>();
+            assert!(
+                held.bytes() >= made,
+                "{count}: {made}, paid {}",
+                held.bytes()
+            );
+        }
+
+        let one = QueryBudget::new(1 << 20);
+        let mut paid = one.empty_charge();
+        let _groups = wanted_by_generation(&claims[..1], &mut paid).expect("room");
+        let again = [
+            claims[0].clone(),
+            claims[0].clone(),
+            claim(3, email("a@x"), None, 1_000),
+        ];
+        let mut twice = one.empty_charge();
+        wanted_by_generation(&again[..2], &mut twice).expect("room");
+        assert_eq!(twice.bytes(), paid.bytes(), "the value stated twice");
+
+        let short = QueryBudget::new(paid.bytes() - 1);
+        let mut held = short.empty_charge();
         assert!(matches!(
-            decide_with(&engine, &claim(9, email("d@x"), None, 1_000), &points, &deltas),
-            Verdict::HeldBy { holder, .. } if holder == node(3)
+            wanted_by_generation(&again, &mut held),
+            Err(BudgetStop::Memory { .. })
         ));
+        drop(held);
+        assert_eq!(short.memory_used(), 0);
+    }
+
+    /// Without room for what the index covers the decision is the refusal of
+    /// the budget, neither a pass nor a duplicate, and leaves nothing charged.
+    #[test]
+    fn a_decision_without_room_is_refused() {
+        let (engine, _d) = engine();
+        store(&engine, 1, "User", email(&"a".repeat(4096)));
+        let points = BTreeMap::new();
+        for value in ["b@x".to_owned(), "a".repeat(4096)] {
+            let budget = QueryBudget::new(2048);
+            let refused = Evaluation::new(&engine, &[], &points, engine.snapshot())
+                .with_budget(Some(&budget))
+                .decide(&claim(2, email(&value), None, 1_000));
+            assert!(
+                matches!(
+                    refused,
+                    Err(crate::error::StorageError::Budget(
+                        BudgetStop::Memory { .. }
+                    ))
+                ),
+                "{refused:?}"
+            );
+            assert_eq!(budget.memory_used(), 0);
+        }
     }
 
     /// A temporal node holds the values of each of its versions: a value
@@ -2424,6 +3074,13 @@ mod unique_while_building {
             decide(&engine, &claim(9, email("free@x"), None, 3), &[]),
             Verdict::Holds
         );
+        // A row changed by a delta is read for what it holds then.
+        let changed = vec![(encode_node_key(SHARD, node(2)), set(EMAIL, email("z@x")))];
+        for (limit, expected) in [(2, Verdict::OverLimit { limit: 2 }), (3, Verdict::Holds)] {
+            let claim = claim(9, email("free@x"), None, limit);
+            let decided = decide_with(&engine, &claim, &BTreeMap::new(), &changed);
+            assert_eq!(decided, expected);
+        }
         // Rows the build covered are not read, so the same limit suffices.
         assert_eq!(
             decide(&engine, &claim(9, email("free@x"), Some(2), 1), &[]),

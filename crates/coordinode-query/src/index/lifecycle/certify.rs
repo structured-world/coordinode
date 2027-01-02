@@ -276,7 +276,7 @@ impl Shared {
         let mut moves = false;
         for label in labels {
             moves |= store
-                .load_label_at(view, label)
+                .load_label_at(view, label, None)
                 .map_err(text)?
                 .is_some_and(|s| s.candidate_changes_implies());
         }
@@ -400,7 +400,8 @@ impl Shared {
             );
             if let (Some(changes), Some(seen)) = (waits[at], seen[at]) {
                 let due = changes.ask_again().unwrap_or(SEARCH_RECHECK);
-                changes.wait_past(seen, due.min(SEARCH_RECHECK), None);
+                let recheck = std::time::Instant::now().checked_add(due.min(SEARCH_RECHECK));
+                changes.wait_past(seen, None, recheck, None);
             }
         }
     }
@@ -423,7 +424,7 @@ impl Shared {
         let (view, pin) = store.pin_catalog_view();
         for label in labels {
             let schema = store
-                .load_label_at(view, label)
+                .load_label_at(view, label, None)
                 .map_err(text)?
                 .filter(|s| s.candidate().is_some_and(|c| c.operation == generation));
             match schema.as_ref().and_then(|s| s.candidate_schema()) {
@@ -736,7 +737,7 @@ fn is_coupled(
     let mut published = std::collections::BTreeMap::new();
     for label in labels {
         let Some(schema) = schemas
-            .load_label_at(view, label)?
+            .load_label_at(view, label, None)?
             .filter(|s| s.candidate().is_some_and(|c| c.operation == generation))
         else {
             continue;
@@ -881,7 +882,9 @@ fn stage_activation(
     generation: GenerationId,
 ) -> Result<bool, StoreError> {
     let store = LocalSchemaStore::new(engine);
-    let Some(mut schema) = store.load_label_for_update_txn(txn, label)? else {
+    let budget = coordinode_modality::index::WriteBudget::of(txn);
+    let mut paid = budget.get().empty_charge();
+    let Some(mut schema) = store.load_label_for_update_txn(txn, label, Some(&mut paid))? else {
         return Ok(false);
     };
     if !schema
@@ -917,6 +920,7 @@ fn stage_scope_changes(
     generation: GenerationId,
 ) -> Result<(), StoreError> {
     use crate::index::membership::CatalogMembership;
+    use coordinode_core::budget::QueryBudget;
     use coordinode_core::txn::invariant::{Claim, ClaimPredicate};
     let Some(snapshot) = txn.snapshot() else {
         return Err(StoreError::Invariant(
@@ -930,7 +934,8 @@ fn stage_scope_changes(
     // dependence of this commit on them.
     let mut activated = Vec::new();
     for label in labels {
-        let changes = schemas.load_label_at(snapshot, label)?.is_some_and(|s| {
+        let read = schemas.load_label_at(snapshot, label, None)?;
+        let changes = read.is_some_and(|s| {
             s.candidate().is_some_and(|c| c.operation == generation)
                 && s.candidate_changes_implies()
         });
@@ -973,7 +978,9 @@ fn stage_scope_changes(
     for id in read {
         // Read again through the transaction, which holds the commit to the
         // definition the comparison used.
-        schemas.load_label_txn(txn, &before.name_of(id)?)?;
+        let budget = txn.write_budget();
+        let mut paid = budget.as_deref().map(QueryBudget::empty_charge);
+        schemas.load_label_txn(txn, &before.name_of(id)?, paid.as_mut())?;
     }
     Ok(())
 }
@@ -988,7 +995,9 @@ fn stage_withdrawal(
     generation: GenerationId,
 ) -> Result<(), StoreError> {
     let store = LocalSchemaStore::new(engine);
-    let Some(mut schema) = store.load_label_for_update_txn(txn, label)? else {
+    let budget = coordinode_modality::index::WriteBudget::of(txn);
+    let mut paid = budget.get().empty_charge();
+    let Some(mut schema) = store.load_label_for_update_txn(txn, label, Some(&mut paid))? else {
         return Ok(());
     };
     if !schema

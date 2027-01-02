@@ -22,13 +22,23 @@ Functions that compute a single value from their arguments.
 |----------|-----------|---------|-------|
 | `coalesce` | `coalesce(expr, ...)` | first non-null | Any number of arguments |
 | `toString` | `toString(x)` | String | Converts Int, Float, Bool, String |
-| `size` | `size(x)` | Integer | String → character count (Unicode scalar values, as Neo4j); Array → element count |
+| `size` | `size(x)` | Integer | String → character count (Unicode scalar values, as Neo4j); Array, also one inside a `DOCUMENT` → element count; anything else → NULL |
 | `type` | `type(r)` | String | Relationship type (e.g. `"KNOWS"`) |
 | `labels` | `labels(n)` | List\<String\> | Returns list with one label string. Subscript access `labels(n)[0]` is supported |
 | `now` | `now()` | Timestamp | Current timestamp (microseconds since epoch) |
 | `id` | `id(n)` | Integer | Raw 64-bit node identifier. **Neo4j v4 driver compatibility only** — use `elementId` for new code |
 | `elementId` | `elementId(n)` | String | 13-character Crockford base32 encoding of the node ID. Stable across schema changes; case-insensitive on input |
 | `recordVersion` 🔷 | `recordVersion(n)` | Binary | The version of node `n` as this query read it. See [Record version](#record-version) |
+
+`x[i]` is an element of a list and `x[from..to]` a part of it, also of a list
+inside a `DOCUMENT`. A negative position counts from the end. Past the ends an
+element is NULL, and the bounds of a part are cut to the list: `[1, 2, 3][1..99]`
+is `[2, 3]` and `[1, 2, 3][5..9]` is empty. `x['key']` is an entry of a map.
+
+A list inside a `DOCUMENT`, or a part of one, is taken as a list by `IN`, `+`,
+`UNWIND`, `FOREACH`, list comprehensions, `reduce`, `all` / `any` / `none` /
+`single`, `IS :: LIST`, and by `size`, `isEmpty`, `valueType`, `head`, `last`,
+`tail`, `reverse`, `split` (its delimiters) and the `to…List` conversions.
 
 ### Record version ✅ 🔷
 

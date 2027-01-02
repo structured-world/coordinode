@@ -2,6 +2,7 @@ use super::*;
 use crate::cypher::ast::{
     BinaryOperator, Expr, ListPredicateKind, MapProjectionItem, StringOp, UnaryOperator,
 };
+use crate::executor::row::Row;
 use coordinode_cypher::syntax::Value as Literal;
 
 /// Evaluate a cypher test expression through the production path: lower it to
@@ -1125,7 +1126,11 @@ fn try_call_fn(name: &str, args: Vec<Value>) -> Result<Value, super::EvalError> 
         .enumerate()
         .map(|(i, v)| (format!("p{i}"), v))
         .collect();
-    lowered.substitute_params(&params);
+    let budget = coordinode_core::budget::QueryBudget::new(u64::MAX);
+    let mut paid = budget.empty_charge();
+    lowered
+        .substitute_params(&params, &mut paid)
+        .expect("without a limit");
     crate::executor::eval_neutral::eval_neutral(&lowered, &empty_row())
 }
 
@@ -1919,7 +1924,7 @@ fn list_fn_keys() {
 // exactly these, and matching it is what lets a client switch over.
 
 fn binary(left: Value, op: BinOp, right: Value) -> Result<Value, super::EvalError> {
-    super::eval_binary_op(&left, op, &right)
+    super::eval_binary_op(&left, op, &right, &super::QueryBudget::new(0))
 }
 
 #[test]

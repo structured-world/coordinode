@@ -30,6 +30,7 @@
 //! its identities and binds its name in the publishing transaction, so a
 //! failed or refused publication takes nothing, and no number is reused.
 
+use coordinode_core::budget::{push_charged, reserve_charged};
 use coordinode_core::graph::intern::validate_name_len;
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
@@ -52,8 +53,8 @@ use coordinode_storage::error::StorageError;
 use crate::error::{StoreError, StoreResult};
 use crate::index_def::{
     CopyQualification, DuplicateRepairRecord, GenerationId, IndexBuildRecord, IndexDefinition,
-    IndexDescriptor, IndexId, IndexIntegrityRecord, IndexProfile, LabelCertificationRecord,
-    NamespaceIndexPolicy, SelectionPart,
+    IndexDescriptor, IndexId, IndexIntegrityRecord, IndexProfile, IndexType,
+    LabelCertificationRecord, NamespaceIndexPolicy, SelectionPart,
 };
 
 /// One label's members in one shard of a label lookup: what
@@ -708,6 +709,20 @@ pub trait IndexStore {
     /// A storage failure.
     fn list_builds(&self) -> StoreResult<Vec<IndexBuildRecord>>;
 
+    /// The records [`Self::list_builds`] lists, handed to `visit` one at a
+    /// time. Each is charged to the budget of `within` before it is decoded,
+    /// until `visit` returns; what a visitor keeps longer it pays for itself.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::list_builds`]; [`StoreError::Budget`] when a record does
+    /// not fit; whatever `visit` refuses with.
+    fn visit_builds<E: From<StoreError>>(
+        &self,
+        within: &coordinode_core::budget::MemoryCharge<'_>,
+        visit: impl FnMut(IndexBuildRecord) -> Result<(), E>,
+    ) -> Result<(), E>;
+
     /// Stage `record` through a statement [`Transaction`], only while the
     /// stored record of its generation is at `version` when it commits
     /// (`None`: while there is none), so two movers of one build cannot
@@ -858,6 +873,19 @@ pub trait IndexStore {
     ///
     /// A storage failure or an undecodable record.
     fn list_integrity(&self) -> StoreResult<Vec<IndexIntegrityRecord>>;
+
+    /// The records [`Self::list_integrity`] lists, handed to `visit` and
+    /// charged as [`Self::visit_builds`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::list_integrity`]; [`StoreError::Budget`] when a record does
+    /// not fit; whatever `visit` refuses with.
+    fn visit_integrity<E: From<StoreError>>(
+        &self,
+        within: &coordinode_core::budget::MemoryCharge<'_>,
+        visit: impl FnMut(IndexIntegrityRecord) -> Result<(), E>,
+    ) -> Result<(), E>;
 
     /// What a member's registry takes from every integrity record, read
     /// without the evidence they keep.
@@ -1136,7 +1164,148 @@ impl<'a> LocalIndexStore<'a> {
     pub fn new(engine: &'a StorageEngine) -> Self {
         Self { engine }
     }
+
+    /// Every catalog record under `prefix` in key order, decoded and handed
+    /// to `visit` one at a time. A record takes at most its encoded length
+    /// and `beside` bytes, charged to the budget of `within` before it is
+    /// decoded and returned once `visit` is done with it.
+    fn visit_catalog<T: serde::de::DeserializeOwned, E: From<StoreError>>(
+        &self,
+        kind: &'static str,
+        prefix: &[u8],
+        beside: u64,
+        within: &coordinode_core::budget::MemoryCharge<'_>,
+        mut visit: impl FnMut(T) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let scan = self
+            .engine
+            .prefix_scan(Partition::Schema, prefix)
+            .map_err(StoreError::from)?;
+        for guard in scan {
+            let (key, value) = guard.into_inner().map_err(StoreError::from)?;
+            let mut held = within.empty_like();
+            held.grow(value.len() as u64 + beside)
+                .map_err(StoreError::from)?;
+            visit(decode_catalog(kind, &key, &value)?)?;
+        }
+        Ok(())
+    }
+
+    /// The catalog record at `key`, decoded once `held` has paid for what
+    /// [`Self::visit_catalog`] charges a record it lists.
+    fn read_catalog<T: serde::de::DeserializeOwned>(
+        &self,
+        kind: &'static str,
+        key: &[u8],
+        beside: u64,
+        held: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<Option<T>> {
+        let Some(value) = self.engine.get(Partition::Schema, key)? else {
+            return Ok(None);
+        };
+        held.grow(value.len() as u64 + beside)?;
+        decode(kind, &value).map(Some)
+    }
+
+    /// The build record of `generation`, charged to `held` before it is
+    /// decoded: `held` is kept as long as the record is.
+    ///
+    /// # Errors
+    ///
+    /// As [`IndexStore::load_build`]; [`StoreError::Budget`] when it does not
+    /// fit.
+    pub fn build_within(
+        &self,
+        generation: GenerationId,
+        held: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<Option<IndexBuildRecord>> {
+        let key = IndexBuildRecord::key_of(generation);
+        self.read_catalog("index build record", &key, 0, held)
+    }
+
+    /// The integrity record of `generation`, charged as
+    /// [`Self::build_within`] charges a build's.
+    ///
+    /// # Errors
+    ///
+    /// As [`IndexStore::load_integrity`]; [`StoreError::Budget`] when it does
+    /// not fit.
+    pub fn integrity_within(
+        &self,
+        generation: GenerationId,
+        held: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<Option<IndexIntegrityRecord>> {
+        let key = IndexIntegrityRecord::key_of(generation);
+        self.read_catalog("index integrity record", &key, EVIDENCE_LIST_BYTES, held)
+    }
+
+    /// The definition of index `id` read for placement
+    /// ([`IndexDefinition::for_placement_from_msgpack`]), without its vector
+    /// and text configurations. The encoded record and what is decoded from
+    /// it are charged to `held` before the decode: `held` is kept as long as
+    /// the definition, or a part of it, is.
+    ///
+    /// # Errors
+    ///
+    /// As [`IndexStore::load_definition`]; [`StoreError::Budget`] when it
+    /// does not fit.
+    pub fn definition_for_placement(
+        &self,
+        id: IndexId,
+        held: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<Option<IndexDefinition>> {
+        let unreadable = |e: rmp_serde::decode::Error| StoreError::Decode {
+            kind: "index definition",
+            message: e.to_string(),
+        };
+        let key = IndexDefinition::schema_key_of(id);
+        let Some(value) = self.engine.get(Partition::Schema, &key)? else {
+            return Ok(None);
+        };
+        let kept = IndexDefinition::for_placement_bound(&value).map_err(unreadable)?;
+        held.grow((value.len() + kept) as u64)?;
+        IndexDefinition::for_placement_from_msgpack(&value)
+            .map(Some)
+            .map_err(unreadable)
+    }
+
+    /// The whole definition of index `id`. `held` pays for the encoded record
+    /// and what is decoded from it before the decode, and for the definition
+    /// after it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::definition_for_placement`].
+    pub fn definition_within(
+        &self,
+        id: IndexId,
+        held: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<Option<IndexDefinition>> {
+        const KIND: &str = "index definition";
+        let key = IndexDefinition::schema_key_of(id);
+        self.engine
+            .read_conditioned(Partition::Schema, &key, |found| {
+                let Some((value, _)) = found else {
+                    return Ok(None);
+                };
+                let bound =
+                    IndexDefinition::decode_bound(value).map_err(|e| StoreError::Decode {
+                        kind: KIND,
+                        message: e.to_string(),
+                    })?;
+                let reserved = (core::mem::size_of::<IndexDefinition>() + bound) as u64;
+                held.grow(reserved)?;
+                let def: IndexDefinition = decode(KIND, value)?;
+                held.shrink(reserved - def.held_bytes());
+                Ok(Some(def))
+            })?
+    }
 }
+
+/// What the list of disagreements an integrity record keeps takes at most
+/// beside its encoding, which holds the bytes and texts in it.
+const EVIDENCE_LIST_BYTES: u64 = (IndexIntegrityRecord::MAX_EVIDENCE
+    * core::mem::size_of::<crate::index_def::Mismatch>()) as u64;
 
 /// Empty `buffer` and make room in it for `len` bytes, passing `charge`
 /// exactly the bytes its capacity is about to grow by, before it grows: the
@@ -1251,7 +1420,11 @@ fn advance_revision(
 }
 
 fn encode<T: serde::Serialize>(what: &'static str, value: &T) -> StoreResult<Vec<u8>> {
-    rmp_serde::to_vec(value).map_err(|e| StoreError::Invariant(format!("{what} serialize: {e}")))
+    rmp_serde::to_vec(value).map_err(|e| unencodable(what, &e))
+}
+
+fn unencodable(what: &'static str, e: &rmp_serde::encode::Error) -> StoreError {
+    StoreError::Invariant(format!("{what} serialize: {e}"))
 }
 
 fn decode<T: serde::de::DeserializeOwned>(kind: &'static str, bytes: &[u8]) -> StoreResult<T> {
@@ -1259,6 +1432,22 @@ fn decode<T: serde::de::DeserializeOwned>(kind: &'static str, bytes: &[u8]) -> S
         kind,
         message: e.to_string(),
     })
+}
+
+/// The definition encoded in `bytes` read for placement, `charge` covering
+/// it before it is decoded.
+fn placement_charged(
+    bytes: &[u8],
+    charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+) -> StoreResult<IndexDefinition> {
+    let undecodable = |e: rmp_serde::decode::Error| StoreError::Decode {
+        kind: "index definition",
+        message: e.to_string(),
+    };
+    let bound = IndexDefinition::for_placement_bound(bytes).map_err(undecodable)?;
+    // Bytes of memory about to exist: fits in u64.
+    charge.grow(bound as u64)?;
+    IndexDefinition::for_placement_from_msgpack(bytes).map_err(undecodable)
 }
 
 /// Decode a catalog record listed at `key`. One that does not decode refuses
@@ -1367,8 +1556,8 @@ where
     })
 }
 
-/// `staged`, a rewrite of the definition `read` that changes only its
-/// parts, written over `standing` when `standing` is `read` moved on by the
+/// `staged`, a rewrite of the definition `read` that only adds parts after
+/// its own, moved over `standing` when `standing` is `read` moved on by the
 /// index's own executors alone ([`IndexDefinition::is_upkeep_of`]): in the
 /// state standing there, without the parts folded since and with the parts
 /// `staged` adds. `None` for any other change on either side.
@@ -1376,16 +1565,26 @@ fn past_upkeep(
     read: &IndexDefinition,
     standing: &IndexDefinition,
     mut staged: IndexDefinition,
-) -> StoreResult<Option<Vec<u8>>> {
-    if !standing.is_upkeep_of(read) || !staged.same_except_parts(read) {
-        return Ok(None);
+) -> Option<IndexDefinition> {
+    if !standing.is_upkeep_of(read)
+        || !staged.same_except_parts(read)
+        || !staged.selection.starts_with(&read.selection)
+    {
+        return None;
     }
     staged.state = standing.state.clone();
-    // The parts folded since are gone from the rewrite too.
-    staged
-        .selection
-        .retain(|part| standing.selection.contains(part) || !read.selection.contains(part));
-    encode("index definition", &staged).map(Some)
+    // The parts folded since are gone from the rewrite too. Those standing
+    // are parts of `read` in its order, so one pass over both tells them.
+    let mut kept = standing.selection.iter().peekable();
+    let mut read_left = read.selection.len();
+    staged.selection.retain(|part| {
+        if read_left == 0 {
+            return true;
+        }
+        read_left -= 1;
+        kept.next_if(|standing| *standing == part).is_some()
+    });
+    Some(staged)
 }
 
 fn decode_index_id(bytes: &[u8]) -> StoreResult<IndexId> {
@@ -1470,7 +1669,6 @@ fn take_exact_entries(
     kept: &mut coordinode_core::budget::MemoryCharge<'_>,
     budget: &coordinode_core::budget::QueryBudget,
 ) -> StoreResult<bool> {
-    let id_bytes = core::mem::size_of::<NodeId>() as u64;
     for _ in 0..limit {
         let Some(guard) = entries.next() else {
             return Ok(true);
@@ -1486,13 +1684,7 @@ fn take_exact_entries(
         if found.last() == Some(&id) {
             continue;
         }
-        if found.len() == found.capacity() {
-            let more = found.capacity().max(4);
-            // `more` slots of memory about to exist: the product fits in u64.
-            kept.grow(more as u64 * id_bytes)?;
-            found.reserve_exact(more);
-        }
-        found.push(id);
+        push_charged(found, id, kept)?;
     }
     Ok(false)
 }
@@ -1700,24 +1892,57 @@ impl LocalIndexStore<'_> {
             .transpose()
     }
 
+    /// [`IndexStore::definition_versioned`] of a label lookup or a B-tree
+    /// index, read for placement
+    /// ([`IndexDefinition::for_placement_from_msgpack`]), which for those is
+    /// the definition whole. `charge` covers it before it is decoded, out of
+    /// the store's own bytes.
+    ///
+    /// # Errors
+    ///
+    /// A storage or decode failure, or the refusal of the budget behind
+    /// `charge`.
+    pub fn definition_for_placement_versioned(
+        &self,
+        id: IndexId,
+        charge: &mut coordinode_core::budget::MemoryCharge<'_>,
+    ) -> StoreResult<Option<(IndexDefinition, u64)>> {
+        let key = IndexDefinition::schema_key_of(id);
+        self.engine
+            .read_conditioned(Partition::Schema, &key, |found| {
+                let Some((bytes, version)) = found else {
+                    return Ok(None);
+                };
+                Ok(Some((placement_charged(bytes, charge)?, version)))
+            })?
+    }
+
     /// [`IndexStore::build_on_definition_txn`] for a rewrite of `read`, the
-    /// definition of `read.id` as read whole at `version`, that the index's
+    /// label lookup's definition as read whole at `version`, that its
     /// own executors may move on before this commit: a commit finding the
     /// definition published ready by its build, or without parts of concluded
     /// changes a fold took back ([`IndexDefinition::is_upkeep_of`]), writes
     /// its rewrite over the one standing, in its state, without the folded
     /// parts and with those it adds, instead of being refused. Any other
-    /// change of the definition refuses it as the condition would.
+    /// change of the definition refuses it as the condition would. The budget
+    /// `txn` charges its writes to pays for the copy of `read` kept until the
+    /// commit, and for what the commit decodes to compare.
     ///
     /// # Errors
     ///
-    /// A storage failure.
+    /// A storage failure, or the budget's refusal.
     pub fn build_on_definition_past_upkeep_txn(
         &self,
         txn: &mut Transaction,
         read: &IndexDefinition,
         version: u64,
     ) -> StoreResult<()> {
+        debug_assert_eq!(read.index_type, IndexType::Labels);
+        let budget = WriteBudget::of(txn);
+        // The lookup has no name, label or property: its parts are all it
+        // holds. Bytes of memory about to exist: fits in u64.
+        let parts = core::mem::size_of_val(read.selection.as_slice()) as u64;
+        budget.get().reserve(parts)?.keep_until_query_ends();
         let read = read.clone();
         let key = IndexDefinition::schema_key_of(read.id);
         txn.accept_condition_rebasing(
@@ -1725,14 +1950,25 @@ impl LocalIndexStore<'_> {
             &key,
             version,
             Box::new(move |standing, staged| {
-                let unreadable = |e: StoreError| {
-                    coordinode_storage::error::StorageError::Serialization(e.to_string())
+                let unreadable = |e: StoreError| match e {
+                    StoreError::Budget(stop) => StorageError::Budget(stop),
+                    e => StorageError::Serialization(e.to_string()),
                 };
-                let standing: IndexDefinition =
-                    decode("index definition", standing).map_err(unreadable)?;
-                let staged: IndexDefinition =
-                    decode("index definition", staged).map_err(unreadable)?;
-                past_upkeep(&read, &standing, staged).map_err(unreadable)
+                // Both definitions decoded, given back once compared.
+                let mut paid = budget.get().empty_charge();
+                let standing = placement_charged(standing, &mut paid).map_err(unreadable)?;
+                let rewrite = placement_charged(staged, &mut paid).map_err(unreadable)?;
+                let Some(rewrite) = past_upkeep(&read, &standing, rewrite) else {
+                    return Ok(false);
+                };
+                // Into the buffer paid for already: the rewrite only loses
+                // parts, and a build's record when it was published ready.
+                let room = staged.capacity();
+                staged.clear();
+                rmp_serde::encode::write(staged, &rewrite)
+                    .map_err(|e| unreadable(unencodable("index definition", &e)))?;
+                debug_assert_eq!(staged.capacity(), room, "the rewrite outgrew its buffer");
+                Ok(true)
             }),
         )?;
         Ok(())
@@ -1765,8 +2001,8 @@ impl LocalIndexStore<'_> {
                 .map(ExactScanStep::Done));
         };
         let mut entries = entries;
-        let mut found = Vec::new();
         let mut kept = budget.empty_charge();
+        let mut found = Vec::new();
         let ran_out = take_exact_entries(
             &mut entries,
             index.generation,
@@ -1834,6 +2070,7 @@ impl LocalIndexStore<'_> {
                 detail: e.to_string(),
             })
         };
+        let mut held = budget.empty_charge();
         let mut out: Vec<IndexDefinition> = Vec::new();
         for guard in self
             .engine
@@ -1853,19 +2090,14 @@ impl LocalIndexStore<'_> {
             let kept =
                 IndexDefinition::for_placement_bound(&value).map_err(|e| unreadable(&key, e))?;
             // Bytes of memory about to exist: fits in u64.
-            budget.reserve(kept as u64)?.keep_until_query_ends();
-            if out.len() == out.capacity() {
-                let more = out.len().max(4);
-                budget
-                    .reserve((more * core::mem::size_of::<IndexDefinition>()) as u64)?
-                    .keep_until_query_ends();
-                out.reserve_exact(more);
-            }
+            held.grow(kept as u64)?;
+            reserve_charged(&mut out, 1, &mut held)?;
             out.push(
                 IndexDefinition::for_placement_from_msgpack(&value)
                     .map_err(|e| unreadable(&key, e))?,
             );
         }
+        held.keep_until_query_ends();
         Ok(out)
     }
 
@@ -1973,6 +2205,47 @@ impl LocalIndexStore<'_> {
             Partition::Schema,
             &DuplicateRepairRecord::prefix_of(generation),
         )?)
+    }
+
+    /// The repairs [`Self::list_repairs_at`] lists, handed to `visit` one at
+    /// a time. What a record allocates is charged to `paid` before it is
+    /// decoded, and `visit` takes over both.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::list_repairs_at`]; [`StoreError::Budget`] when a record does
+    /// not fit; whatever `visit` refuses with.
+    pub fn visit_repairs_at<E: From<StoreError>>(
+        &self,
+        view: coordinode_storage::engine::StorageSnapshot,
+        generation: GenerationId,
+        paid: &mut coordinode_core::budget::MemoryCharge<'_>,
+        mut visit: impl FnMut(
+            DuplicateRepairRecord,
+            &mut coordinode_core::budget::MemoryCharge<'_>,
+        ) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let records = self
+            .engine
+            .snapshot_prefix_iter(
+                &view,
+                Partition::Schema,
+                &DuplicateRepairRecord::prefix_of(generation),
+            )
+            .map_err(StoreError::from)?;
+        for guard in records {
+            let (key, value) = guard.into_inner().map_err(StoreError::from)?;
+            // The record's texts are parts of its encoding, so they take no
+            // more than it does; the rest returns once they are known.
+            let encoded = value.len() as u64;
+            paid.grow(encoded).map_err(StoreError::from)?;
+            let record: DuplicateRepairRecord = decode_catalog("index build repair", &key, &value)?;
+            let texts = [&record.property, &record.old, &record.new];
+            let held: u64 = texts.iter().map(|text| text.capacity() as u64).sum();
+            paid.shrink(encoded - held);
+            visit(record, paid)?;
+        }
+        Ok(())
     }
 }
 
@@ -2096,7 +2369,6 @@ impl IndexStore for LocalIndexStore<'_> {
         let Ok(tuple) = encode_tuple(values) else {
             return Ok(None);
         };
-        let id_bytes = core::mem::size_of::<NodeId>() as u64;
         let mut kept = budget.empty_charge();
         let prefix = entry_value_prefix(index.generation, &tuple);
         let mut out: Vec<NodeId> = Vec::new();
@@ -2111,14 +2383,7 @@ impl IndexStore for LocalIndexStore<'_> {
             if out.last() == Some(&id) {
                 return Ok(());
             }
-            if out.len() == out.capacity() {
-                let more = out.capacity().max(4);
-                // `more` slots of memory that is about to exist: the product
-                // fits in u64.
-                kept.grow(more as u64 * id_bytes)?;
-                out.reserve_exact(more);
-            }
-            out.push(id);
+            push_charged(&mut out, id, &mut kept)?;
             Ok::<(), StoreError>(())
         })?;
         kept.keep_until_query_ends();
@@ -2157,7 +2422,7 @@ impl IndexStore for LocalIndexStore<'_> {
         if encode_element(from, &mut start).is_err() || encode_element(to, &mut end).is_err() {
             return Ok(None);
         }
-        let page = txn.range_scan_paged(Partition::Idx, &start, &end, after, limit)?;
+        let page = txn.range_scan_paged(&[Partition::Idx], &start, &end, after, limit)?;
         let mut entries = Vec::with_capacity(page.rows.len());
         for (key, _) in &page.rows {
             if let Some((id, valid_from)) = decode_entry(index.generation, key) {
@@ -2525,9 +2790,16 @@ impl IndexStore for LocalIndexStore<'_> {
     }
 
     fn put_definition_txn(&self, txn: &mut Transaction, def: &IndexDefinition) -> StoreResult<()> {
-        let value = encode("index definition", def)?;
-        txn.put(Partition::Schema, &def.schema_key(), &value)?;
-        Ok(())
+        let failed = |e| unencodable("index definition", &e);
+        let mut told = coordinode_core::graph::doc_delta::EncodedLen(0);
+        rmp_serde::encode::write(&mut told, def).map_err(failed)?;
+        // Encoded once, into the buffer the transaction keeps, after it is
+        // paid for.
+        txn.put_encoded(Partition::Schema, &def.schema_key(), told.0, |len| {
+            let mut value = Vec::with_capacity(len);
+            rmp_serde::encode::write(&mut value, def).map_err(failed)?;
+            Ok(value)
+        })
     }
 
     fn delete_definition_txn(
@@ -2669,15 +2941,28 @@ impl IndexStore for LocalIndexStore<'_> {
     }
 
     fn list_builds(&self) -> StoreResult<Vec<IndexBuildRecord>> {
+        let budget = coordinode_core::budget::QueryBudget::new(u64::MAX);
         let mut out = Vec::new();
-        for guard in self
-            .engine
-            .prefix_scan(Partition::Schema, IndexBuildRecord::PREFIX)?
-        {
-            let (key, value) = guard.into_inner()?;
-            out.push(decode_catalog("index build record", &key, &value)?);
-        }
+        self.visit_builds(&budget.empty_charge(), |record| {
+            out.push(record);
+            Ok::<_, StoreError>(())
+        })?;
         Ok(out)
+    }
+
+    fn visit_builds<E: From<StoreError>>(
+        &self,
+        within: &coordinode_core::budget::MemoryCharge<'_>,
+        visit: impl FnMut(IndexBuildRecord) -> Result<(), E>,
+    ) -> Result<(), E> {
+        // Its texts are parts of its encoding, so they take no more than it.
+        self.visit_catalog(
+            "index build record",
+            IndexBuildRecord::PREFIX,
+            0,
+            within,
+            visit,
+        )
     }
 
     fn put_build_txn(
@@ -2834,15 +3119,27 @@ impl IndexStore for LocalIndexStore<'_> {
     }
 
     fn list_integrity(&self) -> StoreResult<Vec<IndexIntegrityRecord>> {
+        let budget = coordinode_core::budget::QueryBudget::new(u64::MAX);
         let mut out = Vec::new();
-        for guard in self
-            .engine
-            .prefix_scan(Partition::Schema, IndexIntegrityRecord::PREFIX)?
-        {
-            let (key, value) = guard.into_inner()?;
-            out.push(decode_catalog("index integrity record", &key, &value)?);
-        }
+        self.visit_integrity(&budget.empty_charge(), |record| {
+            out.push(record);
+            Ok::<_, StoreError>(())
+        })?;
         Ok(out)
+    }
+
+    fn visit_integrity<E: From<StoreError>>(
+        &self,
+        within: &coordinode_core::budget::MemoryCharge<'_>,
+        visit: impl FnMut(IndexIntegrityRecord) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.visit_catalog(
+            "index integrity record",
+            IndexIntegrityRecord::PREFIX,
+            EVIDENCE_LIST_BYTES,
+            within,
+            visit,
+        )
     }
 
     fn integrity_states(&self) -> StoreResult<Vec<crate::index_def::IntegrityState>> {
@@ -3171,7 +3468,7 @@ impl IndexStore for LocalIndexStore<'_> {
         limit: usize,
     ) -> StoreResult<StoredEntryPage> {
         let [(start, end), _] = generation_ranges(index.generation);
-        let page = txn.range_scan_paged(Partition::Idx, &start, &end, after, limit)?;
+        let page = txn.range_scan_paged(&[Partition::Idx], &start, &end, after, limit)?;
         let mut entries = Vec::with_capacity(page.rows.len());
         for (key, _) in &page.rows {
             if let Some((tuple, node_id, valid_from)) = decode_entry_parts(index.generation, key) {
@@ -3212,13 +3509,7 @@ impl IndexStore for LocalIndexStore<'_> {
                 if let Some((id, _)) = decode_entry(index.generation, key)
                     && out.last().map(|n| n.as_raw()) != Some(id)
                 {
-                    if out.len() == out.capacity() {
-                        let more = out.len().max(4);
-                        // Bytes of memory about to exist: fits in u64.
-                        held.grow((more * core::mem::size_of::<NodeId>()) as u64)?;
-                        out.reserve_exact(more);
-                    }
-                    out.push(NodeId::from_raw(id));
+                    push_charged(&mut out, NodeId::from_raw(id), held)?;
                 }
                 Ok(())
             },

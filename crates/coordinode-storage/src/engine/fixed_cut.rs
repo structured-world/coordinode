@@ -351,8 +351,7 @@ impl CutRows {
             }
             // A whole block, or the budget's last room when a block does not
             // fit: one more block, not one per row, near the limit.
-            // A budget refuses every reservation past its limit.
-            let room = budget.memory_limit() - budget.memory_used();
+            let room = budget.memory_left();
             // Slices of memory that exist: their lengths fit in u64.
             let size = (len.max(ROW_BLOCK) as u64).min(room).max(len as u64);
             charge.grow(size)?;

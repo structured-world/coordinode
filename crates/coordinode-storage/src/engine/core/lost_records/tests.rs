@@ -35,8 +35,8 @@ fn trees() -> Trees {
 
 /// Write `value` at `ts` as a commit stores it.
 fn put(tree: &AnyTree, key: &str, value: &str, ts: SeqNo) {
-    let stored = revision::stored(RECORDS, key.as_bytes(), value.as_bytes(), ts);
-    tree.insert(key, stored.as_ref(), ts);
+    let stored = revision::stored(RECORDS, key.as_bytes(), value.as_bytes(), ts).expect("stored");
+    tree.insert(key, stored, ts);
 }
 
 fn flush(tree: &AnyTree) {

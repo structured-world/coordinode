@@ -1,6 +1,25 @@
+use std::collections::HashMap;
+
 use super::*;
 use crate::graph::types::VectorMetric;
 use crate::schema::definition::{ConstraintKind, ConstraintState, NodeConstraint, SchemaMode};
+
+/// [`super::validate_properties`] of the properties `props` as a record keeps
+/// them, under the ids `field_names` names, against no limit.
+fn validate_properties(
+    schema: &LabelSchema,
+    props: &HashMap<u32, Value>,
+    field_names: &HashMap<u32, String>,
+) -> Result<(), ValidationError> {
+    let named = props
+        .iter()
+        .map(|(id, v)| Ok::<_, BudgetStop>((field_names[id].as_str(), v)));
+    let value_of = |name: &str| {
+        let (id, _) = field_names.iter().find(|(_, known)| *known == name)?;
+        props.get(id)
+    };
+    super::validate_properties(schema, named, value_of, None).expect("nothing limits it")
+}
 
 fn make_field_names(pairs: &[(&str, u32)]) -> HashMap<u32, String> {
     pairs
@@ -39,9 +58,15 @@ fn type_mismatch() {
     props.insert(1, Value::String("Alice".into()));
     props.insert(2, Value::String("not an int".into())); // age should be INT
 
-    let errors = validate_properties(&schema, &props, &field_names).expect_err("should fail");
-    assert_eq!(errors.len(), 1);
-    assert!(matches!(errors[0], ValidationError::TypeMismatch { .. }));
+    let error = validate_properties(&schema, &props, &field_names).expect_err("should fail");
+    assert_eq!(
+        error,
+        ValidationError::TypeMismatch {
+            property: "age".into(),
+            expected: "INT".into(),
+            got: "STRING".into(),
+        }
+    );
 }
 
 #[test]
@@ -51,10 +76,11 @@ fn not_null_violation_missing() {
     let mut props = HashMap::new();
     props.insert(2, Value::Int(30));
 
-    let errors = validate_properties(&schema, &props, &field_names).expect_err("should fail");
-    assert!(errors.iter().any(
-        |e| matches!(e, ValidationError::NotNullViolation { property } if property == "name")
-    ));
+    let error = validate_properties(&schema, &props, &field_names).expect_err("should fail");
+    let missing = ValidationError::NotNullViolation {
+        property: "name".into(),
+    };
+    assert_eq!(error, missing);
 }
 
 #[test]
@@ -64,12 +90,11 @@ fn not_null_violation_explicit_null() {
     let mut props = HashMap::new();
     props.insert(1, Value::Null); // name is NOT NULL but set to null
 
-    let errors = validate_properties(&schema, &props, &field_names).expect_err("should fail");
-    assert!(
-        errors
-            .iter()
-            .any(|e| matches!(e, ValidationError::NotNullViolation { .. }))
-    );
+    let error = validate_properties(&schema, &props, &field_names).expect_err("should fail");
+    let null = ValidationError::NotNullViolation {
+        property: "name".into(),
+    };
+    assert_eq!(error, null);
 }
 
 #[test]
@@ -116,9 +141,9 @@ fn vector_dims_mismatch() {
     let mut props = HashMap::new();
     props.insert(1, Value::Vector(vec![0.1, 0.2, 0.3])); // 3 != 384
 
-    let errors = validate_properties(&schema, &props, &field_names).expect_err("should fail");
+    let error = validate_properties(&schema, &props, &field_names).expect_err("should fail");
     assert!(matches!(
-        errors[0],
+        error,
         ValidationError::VectorDimsMismatch {
             expected: 384,
             got: 3,
@@ -166,11 +191,8 @@ fn array_not_homogeneous() {
         ]),
     );
 
-    let errors = validate_properties(&schema, &props, &field_names).expect_err("should fail");
-    assert!(matches!(
-        errors[0],
-        ValidationError::ArrayNotHomogeneous { .. }
-    ));
+    let error = validate_properties(&schema, &props, &field_names).expect_err("should fail");
+    assert!(matches!(error, ValidationError::ArrayNotHomogeneous { .. }));
 }
 
 #[test]
@@ -201,11 +223,12 @@ fn strict_mode_rejects_unknown() {
     props.insert(1, Value::String("Alice".into()));
     props.insert(99, Value::String("surprise".into()));
 
-    let errors = validate_properties(&schema, &props, &field_names).expect_err("should fail");
-    assert!(errors.iter().any(|e| matches!(
-        e,
-        ValidationError::UnknownProperty { property, .. } if property == "unknown_field"
-    )));
+    let error = validate_properties(&schema, &props, &field_names).expect_err("should fail");
+    let unknown = ValidationError::UnknownProperty {
+        property: "unknown_field".into(),
+        label: "User".into(),
+    };
+    assert_eq!(error, unknown);
 }
 
 #[test]
@@ -232,15 +255,58 @@ fn null_value_passes_type_check() {
     assert!(validate_properties(&schema, &props, &field_names).is_ok());
 }
 
+/// Of a node broken in two ways the property it has is told before the one it
+/// lacks, and once that is mended the other is.
 #[test]
-fn multiple_errors_collected() {
+fn what_a_node_has_is_told_before_what_it_lacks() {
     let schema = user_schema();
     let field_names = make_field_names(&[("age", 2)]); // name missing + age wrong type
     let mut props = HashMap::new();
     props.insert(2, Value::String("wrong".into()));
 
-    let errors = validate_properties(&schema, &props, &field_names).expect_err("should fail");
-    assert!(errors.len() >= 2); // at least: name not null + age type mismatch
+    let error = validate_properties(&schema, &props, &field_names).expect_err("age");
+    assert!(matches!(error, ValidationError::TypeMismatch { property, .. } if property == "age"));
+    props.insert(2, Value::Int(30));
+    let error = validate_properties(&schema, &props, &field_names).expect_err("name");
+    assert!(matches!(error, ValidationError::NotNullViolation { property } if property == "name"));
+}
+
+/// A list of unordered members is compared as an ordered copy, which the
+/// budget is asked for before it is made and has back afterwards. Bug
+/// prevented: a stored list copied for a statement past its limit.
+#[test]
+fn a_check_of_a_node_pays_for_the_members_it_compares() {
+    let mut tags = PropertyDef::new("tags", PropertyType::Array(Box::new(PropertyType::String)));
+    tags.unordered = vec![Vec::new()];
+    let list = |last: &str| {
+        let texts = ["a", "b", last].map(|text| Value::String(text.repeat(1_000)));
+        Value::Array(texts.to_vec())
+    };
+    let needed = members_check_bytes(&list("c"), &tags);
+    let mut schema = LabelSchema::new_node_id("User");
+    schema.add_property(tags);
+    let judged = |value: &Value, limit: u64| {
+        let budget = QueryBudget::new(limit);
+        let judged = super::validate_properties(
+            &schema,
+            core::iter::once(Ok(("tags", value))),
+            |name| (name == "tags").then_some(value),
+            Some(&budget),
+        );
+        assert_eq!(budget.memory_used(), 0, "all of it is given back");
+        judged
+    };
+    assert_eq!(judged(&list("c"), needed), Ok(Ok(())));
+    let repeated = judged(&list("a"), needed).expect("room to compare");
+    assert!(
+        matches!(&repeated, Err(ValidationError::DuplicateMember { .. })),
+        "{repeated:?}"
+    );
+    let refused = judged(&list("c"), needed - 1);
+    assert!(
+        matches!(&refused, Err(BudgetStop::Memory { requested, .. }) if *requested == needed),
+        "{refused:?}"
+    );
 }
 
 #[test]
@@ -283,9 +349,9 @@ fn document_type_mismatch() {
     let mut props = HashMap::new();
     props.insert(1, Value::String("not a document".into()));
 
-    let errors = validate_properties(&schema, &props, &field_names).expect_err("should fail");
+    let error = validate_properties(&schema, &props, &field_names).expect_err("should fail");
     assert!(matches!(
-        errors[0],
+        error,
         ValidationError::TypeMismatch {
             ref expected,
             ref got,
@@ -311,11 +377,8 @@ fn document_size_limit_rejected() {
     let mut props = HashMap::new();
     props.insert(1, Value::Document(large_doc));
 
-    let errors = validate_properties(&schema, &props, &field_names).expect_err("should fail");
-    assert!(matches!(
-        errors[0],
-        ValidationError::DocumentTooLarge { .. }
-    ));
+    let error = validate_properties(&schema, &props, &field_names).expect_err("should fail");
+    assert!(matches!(error, ValidationError::DocumentTooLarge { .. }));
 }
 
 #[test]
@@ -369,8 +432,8 @@ fn validated_mode_still_validates_declared() {
     props.insert(1, Value::String("not an int".into()));
 
     // VALIDATED: declared properties still validated
-    let errors = validate_properties(&schema, &props, &field_names).expect_err("should fail");
-    assert!(matches!(errors[0], ValidationError::TypeMismatch { .. }));
+    let error = validate_properties(&schema, &props, &field_names).expect_err("should fail");
+    assert!(matches!(error, ValidationError::TypeMismatch { .. }));
 }
 
 #[test]
@@ -412,11 +475,11 @@ fn strict_mode_rejects_unknown_via_schema_mode() {
     props.insert(1, Value::String("Alice".into()));
     props.insert(2, Value::String("undeclared".into()));
 
-    let errors = validate_properties(&schema, &props, &field_names).expect_err("should fail");
-    assert!(errors.iter().any(|e| matches!(
-        e,
-        ValidationError::UnknownProperty { property, .. } if property == "extra"
-    )));
+    let error = validate_properties(&schema, &props, &field_names).expect_err("should fail");
+    assert!(
+        matches!(&error, ValidationError::UnknownProperty { property, .. } if property == "extra"),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -442,11 +505,11 @@ fn computed_property_rejects_set() {
     props.insert(1, Value::String("hello".into()));
     props.insert(2, Value::Float(0.5)); // attempting to SET computed field
 
-    let errors = validate_properties(&schema, &props, &field_names).expect_err("should fail");
-    assert!(errors.iter().any(|e| matches!(
-        e,
-        ValidationError::ComputedReadOnly { property } if property == "relevance"
-    )));
+    let error = validate_properties(&schema, &props, &field_names).expect_err("should fail");
+    assert!(
+        matches!(&error, ValidationError::ComputedReadOnly { property } if property == "relevance"),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -489,9 +552,9 @@ fn lookup<'a>(pairs: &'a [(&'a str, Value)]) -> impl Fn(&str) -> Option<Value> +
 #[test]
 fn presence_constraints_hold_without_declarations() {
     let schema = flexible_with(&[("log_at", &["at"], ConstraintKind::NotNull)]);
-    assert!(check_node_constraints(&schema, &lookup(&[("at", Value::Int(1))])).is_ok());
+    assert!(check_node_constraints(&schema, lookup(&[("at", Value::Int(1))])).is_ok());
     for missing in [&[][..], &[("at", Value::Null)][..]] {
-        let err = check_node_constraints(&schema, &lookup(missing)).expect_err("missing");
+        let err = check_node_constraints(&schema, lookup(missing)).expect_err("missing");
         assert_eq!(
             err,
             ValidationError::ConstraintViolation {
@@ -508,7 +571,7 @@ fn presence_constraints_hold_without_declarations() {
 fn node_key_names_the_missing_property() {
     let schema = flexible_with(&[("k", &["a", "b"], ConstraintKind::NodeKey)]);
     let err =
-        check_node_constraints(&schema, &lookup(&[("a", Value::Int(1))])).expect_err("b missing");
+        check_node_constraints(&schema, lookup(&[("a", Value::Int(1))])).expect_err("b missing");
     assert!(
         matches!(&err, ValidationError::ConstraintViolation { property, .. } if property == "b"),
         "{err:?}"
@@ -516,7 +579,7 @@ fn node_key_names_the_missing_property() {
     assert!(
         check_node_constraints(
             &schema,
-            &lookup(&[("a", Value::Int(1)), ("b", Value::Int(2))])
+            lookup(&[("a", Value::Int(1)), ("b", Value::Int(2))])
         )
         .is_ok()
     );
@@ -527,10 +590,10 @@ fn node_key_names_the_missing_property() {
 #[test]
 fn type_constraint_checks_present_values_only() {
     let schema = flexible_with(&[("qty", &["qty"], ConstraintKind::Type(PropertyType::Int))]);
-    assert!(check_node_constraints(&schema, &lookup(&[])).is_ok());
-    assert!(check_node_constraints(&schema, &lookup(&[("qty", Value::Null)])).is_ok());
-    assert!(check_node_constraints(&schema, &lookup(&[("qty", Value::Int(3))])).is_ok());
-    let err = check_node_constraints(&schema, &lookup(&[("qty", Value::Float(3.0))]))
+    assert!(check_node_constraints(&schema, lookup(&[])).is_ok());
+    assert!(check_node_constraints(&schema, lookup(&[("qty", Value::Null)])).is_ok());
+    assert!(check_node_constraints(&schema, lookup(&[("qty", Value::Int(3))])).is_ok());
+    let err = check_node_constraints(&schema, lookup(&[("qty", Value::Float(3.0))]))
         .expect_err("float is not int");
     assert_eq!(
         err.to_string(),
@@ -543,7 +606,7 @@ fn type_constraint_checks_present_values_only() {
 #[test]
 fn uniqueness_is_not_checked_per_node() {
     let schema = flexible_with(&[("u", &["email"], ConstraintKind::Unique)]);
-    assert!(check_node_constraints(&schema, &lookup(&[])).is_ok());
+    assert!(check_node_constraints(&schema, lookup(&[])).is_ok());
 }
 
 /// The scan that enables a schema revision reports constraint violations
@@ -554,12 +617,10 @@ fn validate_properties_reports_constraints_in_flexible_mode() {
     let field_names = make_field_names(&[("msg", 1), ("at", 2)]);
     let mut props = HashMap::new();
     props.insert(1, Value::String("x".into()));
-    let errors = validate_properties(&schema, &props, &field_names).expect_err("at missing");
+    let error = validate_properties(&schema, &props, &field_names).expect_err("at missing");
     assert!(
-        errors
-            .iter()
-            .any(|e| matches!(e, ValidationError::ConstraintViolation { constraint, .. } if constraint == "log_at")),
-        "{errors:?}"
+        matches!(&error, ValidationError::ConstraintViolation { constraint, .. } if constraint == "log_at"),
+        "{error:?}"
     );
     props.insert(2, Value::Int(1));
     assert!(validate_properties(&schema, &props, &field_names).is_ok());
@@ -636,4 +697,36 @@ fn a_map_equals_its_stored_document_in_any_field_order() {
         "a list keeps its order"
     );
     assert!(!map.same_value(&Value::Document(rmpv::Value::Map(Vec::new()))));
+}
+
+/// A check of declared lists says what it copies before it copies it; a
+/// definition that declares none, and a value that has none, take nothing.
+/// The copy of a list of texts is the list and its texts, and its order is
+/// found in no more room than that.
+#[test]
+fn a_check_of_members_tells_the_memory_it_takes() {
+    let plain = PropertyDef::new("tags", PropertyType::Array(Box::new(PropertyType::String)));
+    let mut declared = plain.clone();
+    declared.unordered = vec![Vec::new()];
+    let texts: Vec<Value> = (0..100)
+        .map(|at| Value::String(format!("{at:0>1000}")))
+        .collect();
+    let list = Value::Array(texts);
+    assert_eq!(members_check_bytes(&list, &plain), 0);
+    assert_eq!(members_check_bytes(&Value::Int(1), &declared), 0);
+    let copy = list.rmpv_bytes();
+    assert!(copy > 100 * 1_000);
+    assert_eq!(members_check_bytes(&list, &declared), 3 * copy);
+    let document = Value::Document(list.to_rmpv());
+    assert_eq!(members_check_bytes(&document, &declared), 2 * copy);
+}
+
+/// The size a document is limited by is that of its encoding.
+#[test]
+fn the_size_of_a_document_is_that_of_its_encoding() {
+    let document = Value::Map([("k".to_string(), Value::Int(300))].into()).to_rmpv();
+    let mut encoded = Vec::new();
+    rmpv::encode::write_value(&mut encoded, &document).expect("encode");
+    let size = Value::Document(document).document_serialized_size();
+    assert_eq!(size, Some(encoded.len()));
 }

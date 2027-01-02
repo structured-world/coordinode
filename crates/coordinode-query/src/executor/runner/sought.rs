@@ -1,8 +1,9 @@
 //! What a MERGE or UPSERT states of the match it did not find.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
-use coordinode_core::budget::MemoryCharge;
+use coordinode_core::budget::{MemoryCharge, QueryBudget};
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
 use coordinode_core::schema::definition::LabelSchema;
@@ -14,8 +15,10 @@ use coordinode_core::txn::sought::{
 
 use super::{
     DEFAULT_MAX_HOPS, ExecutionContext, ExecutionError, collect_bound_vars, collect_expr_vars,
+    evaluate_with_storage,
 };
-use crate::executor::eval_neutral::eval_neutral;
+use crate::executor::eval_neutral::evaluate;
+use crate::executor::members::{Declared, compared_variables};
 use crate::executor::row::Row;
 use crate::plan::expr::Expr;
 use crate::plan::{Direction, LengthBound};
@@ -114,10 +117,37 @@ impl ExecutionContext<'_> {
         let budget = std::sync::Arc::clone(&self.budget);
         let mut building = budget.empty_charge();
         let asked = asked_of(pattern)?;
-        if let Some(sought) = self.sought(pattern, &asked, false, &mut building)? {
+        if let Some(sought) = self.sought(&bound_by(pattern), &asked, false, &mut building)? {
             self.keep_absent(sought, asked.ends_alone)?;
         }
         Ok(())
+    }
+
+    /// [`Self::depend_on_absence`] of a node bound to `variable` with
+    /// `labels` and `properties`.
+    pub(super) fn depend_on_no_node(
+        &mut self,
+        variable: &str,
+        labels: &[String],
+        properties: &[(String, Expr)],
+    ) -> Result<(), ExecutionError> {
+        let budget = std::sync::Arc::clone(&self.budget);
+        let mut building = budget.empty_charge();
+        let asked = Asked {
+            start: AskedNode {
+                variable,
+                labels,
+                filters: borrowed(properties),
+                index: None,
+            },
+            hops: Vec::new(),
+            ends_alone: false,
+        };
+        let bound = std::collections::HashSet::from([variable.to_owned()]);
+        match self.sought(&bound, &asked, false, &mut building)? {
+            Some(sought) => self.keep_absent(sought, false),
+            None => Ok(()),
+        }
     }
 
     /// As [`Self::depend_on_absence`], and as one step: no other statement
@@ -129,7 +159,7 @@ impl ExecutionContext<'_> {
         let mut kept = budget.empty_charge();
         let mut building = budget.empty_charge();
         let asked = asked_of(pattern)?;
-        let Some(sought) = self.sought(pattern, &asked, true, &mut building)? else {
+        let Some(sought) = self.sought(&bound_by(pattern), &asked, true, &mut building)? else {
             return Ok(());
         };
         let declared = self.definitions_of(&sought)?;
@@ -257,24 +287,22 @@ impl ExecutionContext<'_> {
         }
     }
 
-    /// `asked`, taken from `pattern`, with its values as the match read them;
-    /// `None` when nothing can match it; `joined` as [`Values`] has it.
+    /// `asked`, whose match binds `bound`, with its values as the match read
+    /// them; `None` when nothing can match it; `joined` as [`Values`] has it.
     /// `building` pays for it before it is built.
     fn sought(
         &mut self,
-        pattern: &LogicalOp,
+        bound: &std::collections::HashSet<String>,
         asked: &Asked<'_>,
         joined: bool,
         building: &mut MemoryCharge<'_>,
     ) -> Result<Option<SoughtMatch>, ExecutionError> {
-        let mut bound = std::collections::HashSet::new();
-        collect_bound_vars(pattern, &mut bound);
         let none = Row::new();
         // Lent back below: building reads the schema through `self`.
         let correlated = self.correlated_row.take();
         let values = Values {
             row: correlated.as_ref().unwrap_or(&none),
-            bound: &bound,
+            bound,
             joined,
         };
         let sought = self.sought_with(asked, values, building);
@@ -347,7 +375,6 @@ impl ExecutionContext<'_> {
         let AskedProperties { known, dependent } =
             self.asked_properties(asked, SoughtPart::Node(place), values, building)?;
         let paid = &mut *building.paid;
-        paid.grow(SoughtNode::building_bytes(known.iter().map(|p| &p.value)))?;
         let node = asked.node_at(place);
         let labels = copied(node.labels, paid)?;
         let in_hand = match values.row.get(node.variable) {
@@ -414,15 +441,8 @@ impl ExecutionContext<'_> {
                 depends_on(expr, paid)?;
                 continue;
             }
-            let constant = match expr {
-                Expr::Literal(value) => value.held_bytes(),
-                _ => 0,
-            };
-            paid.grow(constant)?;
-            let value = eval_neutral(expr, values.row)?;
-            if constant == 0 {
-                paid.grow(value.held_bytes())?;
-            }
+            let value = evaluate(expr, values.row.into(), &Declared::nothing(paid.budget()))?;
+            let value = value.into_value(paid)?;
             if value.is_null() {
                 // One lacking the property matches, as one holding NULL.
                 depends_on(&null, paid)?;
@@ -470,7 +490,7 @@ impl ExecutionContext<'_> {
     fn definitions_of(
         &mut self,
         sought: &SoughtMatch,
-    ) -> Result<Vec<(String, LabelSchema)>, ExecutionError> {
+    ) -> Result<Vec<(String, Arc<LabelSchema>)>, ExecutionError> {
         let mut nodes = Vec::new();
         match sought {
             SoughtMatch::Node(node) => nodes.push(node),
@@ -481,7 +501,7 @@ impl ExecutionContext<'_> {
         }
         let structured =
             |v: &Value| matches!(v, Value::Map(_) | Value::Array(_) | Value::Document(_));
-        let mut definitions: Vec<(String, LabelSchema)> = Vec::new();
+        let mut definitions: Vec<(String, Arc<LabelSchema>)> = Vec::new();
         for node in nodes {
             if !node.properties().iter().any(|p| structured(&p.value)) {
                 continue;
@@ -490,8 +510,8 @@ impl ExecutionContext<'_> {
                 if definitions.iter().any(|(known, _)| known == label) {
                     continue;
                 }
-                if let Some(definition) = self.load_current_label_schema(label)? {
-                    definitions.push((label.clone(), definition));
+                if let Some(definition) = self.shared_label_schema(label)? {
+                    definitions.push((label.clone(), Arc::clone(definition)));
                 }
             }
         }
@@ -500,13 +520,15 @@ impl ExecutionContext<'_> {
 }
 
 /// `pattern` with every filter that would give another value each time it is
-/// evaluated replaced by the value it gives now, so that the match, what is
-/// stated of it and what is created all go by one. A filter reading what the
-/// match binds is left as it is.
-pub(super) fn settled<'p>(
+/// evaluated, one with a subquery among them, replaced by the value it gives
+/// now, so that the match, what is stated of it and what is created all go by
+/// one. A filter reading what the match binds is left as it is. `paid` is of
+/// `budget`.
+pub(super) fn settled<'p, 'b>(
     pattern: &'p LogicalOp,
-    ctx: &ExecutionContext<'_>,
-    paid: &mut MemoryCharge<'_>,
+    budget: &'b Arc<QueryBudget>,
+    ctx: &mut ExecutionContext<'_>,
+    paid: &mut MemoryCharge<'b>,
 ) -> Result<Cow<'p, LogicalOp>, ExecutionError> {
     let mut varies = false;
     let mut bytes = 0;
@@ -518,19 +540,24 @@ pub(super) fn settled<'p>(
         return Ok(Cow::Borrowed(pattern));
     }
     paid.grow(bytes)?;
-    let mut bound = std::collections::HashSet::new();
-    collect_bound_vars(pattern, &mut bound);
+    let bound = bound_by(pattern);
     let none = Row::new();
-    let row = ctx.correlated_row.as_ref().unwrap_or(&none);
+    // Lent back below: a subquery runs through `ctx`, over the row given it.
+    let correlated = ctx.correlated_row.take();
+    let row = correlated.as_ref().unwrap_or(&none);
     let mut settled = pattern.clone();
-    for_each_filter_mut(&mut settled, &mut |expr| {
+    let replaced = for_each_filter_mut(&mut settled, &mut |expr| {
         if !repeatable(expr) && !reads_any(expr, &bound) {
-            let value = eval_neutral(expr, row)?;
-            paid.grow(value.held_bytes())?;
+            let compared = compared_variables([&*expr], paid)?;
+            ctx.load_compared_definitions(&compared, row)?;
+            let value = evaluate_with_storage(expr, row, budget, ctx)?;
+            let value = value.into_value(paid)?;
             *expr = Expr::Literal(value);
         }
         Ok(())
-    })?;
+    });
+    ctx.correlated_row = correlated;
+    replaced?;
     Ok(Cow::Owned(settled))
 }
 
@@ -607,6 +634,13 @@ fn asked_of(pattern: &LogicalOp) -> Result<Asked<'_>, ExecutionError> {
         hops,
         ends_alone: false,
     })
+}
+
+/// The variables a match of `pattern` binds.
+fn bound_by(pattern: &LogicalOp) -> std::collections::HashSet<String> {
+    let mut bound = std::collections::HashSet::new();
+    collect_bound_vars(pattern, &mut bound);
+    bound
 }
 
 fn asked_node(scan: &LogicalOp) -> Result<AskedNode<'_>, ExecutionError> {
@@ -692,6 +726,13 @@ fn reads_any(expr: &Expr, bound: &std::collections::HashSet<String>) -> bool {
         .any(|name| variable_of(name, |variable| bound.contains(variable)).is_some())
 }
 
+/// The variable of `rows` that `name`, one an expression reads, is of.
+pub(super) fn bound_in_rows<'n>(name: &'n str, rows: &[Row]) -> Option<&'n str> {
+    variable_of(name, |variable| {
+        rows.iter().any(|row| row.contains_key(variable))
+    })
+}
+
 /// The variable that `name`, one an expression reads, is of: itself when it
 /// `is_bound`, or else the longest one it carries a property of (`n.age`). A
 /// quoted variable may hold dots itself.
@@ -703,7 +744,7 @@ fn variable_of(name: &str, is_bound: impl Fn(&str) -> bool) -> Option<&str> {
     Some(variable)
 }
 
-fn expr_bytes(expr: &Expr) -> u64 {
+pub(super) fn expr_bytes(expr: &Expr) -> u64 {
     let mut bytes = size_of::<Expr>() as u64;
     match expr {
         Expr::Literal(value) => bytes += value.held_bytes(),

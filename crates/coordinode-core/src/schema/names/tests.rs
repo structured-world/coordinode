@@ -1,3 +1,5 @@
+use alloc::string::ToString;
+
 use super::*;
 use crate::graph::cardinality::encode_cardinality_profile_key;
 use crate::graph::edge::{
@@ -16,6 +18,35 @@ use crate::schema::triggers::{
     encode_trigger_failure_key, encode_trigger_index_key, encode_trigger_key,
     encode_trigger_pending_key,
 };
+
+/// A refusal quotes a name whole up to the bound and a longer one by its
+/// start and size, cut between characters, however the name is divided.
+/// Bug prevented: a refusal made before any budget was open copied a name of
+/// any length.
+#[test]
+fn a_refusal_quotes_a_long_name_by_its_start_and_size() {
+    let whole = "n".repeat(QUOTED_NAME_BYTES);
+    assert_eq!(quoted("").to_string(), "");
+    assert_eq!(quoted("Thing").to_string(), "Thing");
+    assert_eq!(quoted(&whole).to_string(), whole);
+
+    let longer = "n".repeat(QUOTED_NAME_BYTES + 1);
+    let told = alloc::format!("{whole}... (257 bytes)");
+    assert_eq!(quoted(&longer).to_string(), told);
+    let parts = [&longer[..100], "", &longer[100..]];
+    assert_eq!(quoted_parts(parts.into_iter()).to_string(), told);
+    // The bound falls between two parts.
+    let parts = [whole.as_str(), "n"];
+    assert_eq!(quoted_parts(parts.into_iter()).to_string(), told);
+
+    // A character of three bytes stands across the bound.
+    let wide = "\u{20ac}".repeat(100);
+    let start = "\u{20ac}".repeat(QUOTED_NAME_BYTES / 3);
+    assert_eq!(
+        quoted(&wide).to_string(),
+        alloc::format!("{start}... (300 bytes)")
+    );
+}
 
 /// A key's length, as the store keeps it.
 const KEY_LIMIT: usize = u16::MAX as usize;

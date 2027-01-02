@@ -765,10 +765,14 @@ pub(crate) fn apply_oplog_ops_at(
             // A replacement being prepared receives the same write in the
             // same batch, as on the live apply path.
             OplogOp::Insert { key, value, .. } => {
-                let value = crate::engine::revision::stored(part, key, value, seqno);
-                batch.insert(addressing.point(key)?, value.as_ref());
-                if let Some(staging) = addressing.staging_point(key) {
-                    batch.insert(staging, value.as_ref());
+                let value = crate::engine::revision::stored(part, key, value, seqno)?;
+                let point = lsm_tree::UserKey::from(addressing.point(key)?);
+                match addressing.staging_point(key) {
+                    Some(staging) => {
+                        batch.insert(point, value.clone());
+                        batch.insert(staging, value);
+                    }
+                    None => batch.insert(point, value),
                 }
             }
             OplogOp::Delete { key, .. } => {
@@ -778,10 +782,14 @@ pub(crate) fn apply_oplog_ops_at(
                 }
             }
             OplogOp::Merge { key, operand, .. } => {
-                let operand = crate::engine::revision::stored(part, key, operand, seqno);
-                batch.merge(addressing.point(key)?, operand.as_ref());
-                if let Some(staging) = addressing.staging_point(key) {
-                    batch.merge(staging, operand.as_ref());
+                let operand = crate::engine::revision::stored(part, key, operand, seqno)?;
+                let point = lsm_tree::UserKey::from(addressing.point(key)?);
+                match addressing.staging_point(key) {
+                    Some(staging) => {
+                        batch.merge(point, operand.clone());
+                        batch.merge(staging, operand);
+                    }
+                    None => batch.merge(point, operand),
                 }
             }
             OplogOp::RemoveRange { start, end, .. } => {

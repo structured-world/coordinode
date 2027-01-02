@@ -342,6 +342,77 @@ fn changed_keys_since_captures_post_boundary_only() {
     );
 }
 
+/// The keys a statement is given are paid for one by one before they are
+/// copied, however many versions of each there are, and come in order; one
+/// byte less than they take ends the scan with nothing kept.
+/// Bug prevented: every version was copied, outside the statement's limit.
+#[test]
+fn changed_keys_are_paid_for_once_whatever_their_versions() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget, tree_bytes};
+
+    let (engine, _d) = test_engine();
+    let since = engine.snapshot();
+    let long = [b"node:2:".to_vec(), vec![b'x'; 10_000]].concat();
+    for version in 0..50u8 {
+        for key in [b"node:3", &long[..], b"node:1"] {
+            engine.put(Partition::Node, key, &[version]).expect("put");
+        }
+    }
+    let changed = |budget: &QueryBudget| {
+        let mut paid = budget.empty_charge();
+        let keys = engine.changed_keys_since_within(Partition::Node, since, Some(&mut paid));
+        keys.map(|keys| (keys, paid.bytes()))
+    };
+    let enough = QueryBudget::new(u64::MAX);
+    let (keys, paid) = changed(&enough).expect("the keys");
+    let expected = [b"node:1".to_vec(), long.clone(), b"node:3".to_vec()];
+    assert!(keys.iter().eq(&expected), "each once, in order");
+    let bytes: usize = expected.iter().map(Vec::len).sum();
+    assert_eq!(paid, tree_bytes::<Vec<u8>, ()>(3) + bytes as u64);
+    assert_eq!(enough.memory_peak(), paid, "nothing beside them");
+
+    let exact = QueryBudget::new(paid);
+    assert_eq!(changed(&exact).expect("the keys").0, keys);
+    let short = QueryBudget::new(paid - 1);
+    let refused = changed(&short);
+    assert!(
+        matches!(
+            refused,
+            Err(StorageError::Budget(BudgetStop::Memory { .. }))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(short.memory_used(), 0, "given back");
+}
+
+/// A cancelled statement ends while the versions of one key are passed over,
+/// with nothing left to do about them after the scan.
+#[test]
+fn a_cancelled_scan_ends_among_the_versions_of_a_key() {
+    use coordinode_core::budget::{BudgetStop, CHECK_EVERY, QueryBudget};
+
+    let (engine, _d) = test_engine();
+    let since = engine.snapshot();
+    for _ in 0..CHECK_EVERY {
+        engine.put(Partition::Node, b"node:1", b"v").expect("put");
+    }
+    let changed = |budget: &QueryBudget| {
+        let mut paid = budget.empty_charge();
+        engine
+            .changed_keys_since_within(Partition::Node, since, Some(&mut paid))
+            .map(|keys| keys.len())
+    };
+    assert_eq!(changed(&QueryBudget::new(u64::MAX)).expect("the keys"), 1);
+    let cancelled = QueryBudget::new(u64::MAX);
+    cancelled.cancel();
+    let stopped = changed(&cancelled);
+    assert!(
+        matches!(stopped, Err(StorageError::Budget(BudgetStop::Cancelled))),
+        "{stopped:?}"
+    );
+    assert_eq!(cancelled.memory_used(), 0, "given back");
+}
+
 /// Asking what changed from a point no write has reached walks nothing, in
 /// memory or once flushed; a write stamped exactly at that point is reported.
 /// Bugs prevented: every such question held the partition's writers off and

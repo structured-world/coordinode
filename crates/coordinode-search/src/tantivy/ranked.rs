@@ -15,15 +15,15 @@ use coordinode_core::budget::Meter;
 use tantivy::columnar::Column;
 use tantivy::fieldnorm::FieldNormReader;
 use tantivy::query::{Bm25StatisticsProvider, Bm25Weight, EnableScoring, Query, TermQuery};
-use tantivy::schema::document::Value as _;
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{
     DocAddress, DocId, DocSet as _, Score, Searcher, SegmentOrdinal, SegmentReader, TERMINATED,
-    TantivyDocument, Term,
+    Term,
 };
 
+use super::expansion::ExpandedQuery;
 use super::pending::Matches;
-use super::{COMMIT_TS_FIELD, TextSearchError};
+use super::{COMMIT_TS_FIELD, NODE_ID_FIELD, TextSearchError};
 
 /// The order of a ranking over `(score, node id)`: the higher score first,
 /// among equal scores the lower node id. Every list of matches is cut and
@@ -132,20 +132,33 @@ fn doubling(capacity: usize) -> usize {
     capacity.max(64)
 }
 
-/// Where a segment's node ids are read.
-enum NodeIds {
-    /// A column beside the documents.
-    Column(Column<u64>),
-    /// The stored documents, in an index created without the column.
-    Stored,
+/// The node ids of a segment's documents; no column in a segment none of
+/// whose documents has one.
+pub(super) struct NodeIds(Option<Column<u64>>);
+
+impl NodeIds {
+    pub(super) fn of(segment: &SegmentReader) -> Result<Self, TextSearchError> {
+        let column = segment.fast_fields().column_opt::<u64>(NODE_ID_FIELD)?;
+        Ok(Self(column))
+    }
+
+    /// # Errors
+    ///
+    /// A document without a node id: it is no match to leave out silently.
+    pub(super) fn get(&self, doc: DocId) -> Result<u64, TextSearchError> {
+        self.0
+            .as_ref()
+            .and_then(|ids| ids.first(doc))
+            .ok_or_else(|| {
+                TextSearchError::IndexCorrupted(format!("document {doc} has no node id"))
+            })
+    }
 }
 
 /// One segment's documents as the view sees them.
 struct SegmentView<'a> {
-    searcher: &'a Searcher,
     reader: &'a SegmentReader,
     ordinal: SegmentOrdinal,
-    node_id: Field,
     node_ids: NodeIds,
     /// The birth times and the last one the view sees.
     born: Option<(Column<u64>, u64)>,
@@ -183,25 +196,12 @@ impl SegmentView<'_> {
         {
             return Ok(());
         }
-        let address = DocAddress::new(self.ordinal, doc);
-        let node_id = match &self.node_ids {
-            NodeIds::Column(ids) => ids.first(doc),
-            NodeIds::Stored => {
-                meter.work(1)?;
-                let stored: TantivyDocument = self.searcher.doc(address)?;
-                stored.get_first(self.node_id).and_then(|v| v.as_u64())
-            }
+        let ranked = Ranked {
+            score,
+            node_id: self.node_ids.get(doc)?,
+            address: DocAddress::new(self.ordinal, doc),
         };
-        if let Some(node_id) = node_id {
-            kept.offer(
-                Ranked {
-                    score,
-                    node_id,
-                    address,
-                },
-                meter,
-            )?;
-        }
+        kept.offer(ranked, meter)?;
         Ok(())
     }
 }
@@ -211,7 +211,6 @@ impl SegmentView<'_> {
 pub(super) struct RankedView<'a> {
     pub(super) searcher: &'a Searcher,
     pub(super) statistics: &'a dyn Bm25StatisticsProvider,
-    pub(super) node_id: Field,
     pub(super) body: Field,
     /// Leave out the documents born after this; `None` keeps every one.
     pub(super) born_by: Option<u64>,
@@ -238,6 +237,8 @@ impl RankedView<'_> {
             },
             Matches::All => Kept::Every(Vec::new()),
         };
+        let expanded = ExpandedQuery::of(query);
+        expanded.pay(meter)?;
         // Only a cut list has a score to stay below.
         let word = match kept {
             Kept::Best { .. } => query
@@ -248,7 +249,7 @@ impl RankedView<'_> {
         };
         match word {
             Some(word) => self.walk_word(word, &mut kept, meter)?,
-            None => self.walk(query, &mut kept, meter)?,
+            None => self.walk(query, expanded, &mut kept, meter)?,
         }
         Ok(kept.ranked())
     }
@@ -264,22 +265,14 @@ impl RankedView<'_> {
                         "segment ordinal {ordinal} out of range"
                     ))
                 })?;
-                let entry = reader.schema().get_field_entry(self.node_id);
-                let column = if entry.is_fast() {
-                    reader.fast_fields().column_opt::<u64>(entry.name())?
-                } else {
-                    None
-                };
                 let born = match self.born_by {
                     Some(last) => Some((reader.fast_fields().u64(COMMIT_TS_FIELD)?, last)),
                     None => None,
                 };
                 Ok(SegmentView {
-                    searcher: self.searcher,
                     reader,
                     ordinal,
-                    node_id: self.node_id,
-                    node_ids: column.map_or(NodeIds::Stored, NodeIds::Column),
+                    node_ids: NodeIds::of(reader)?,
                     born,
                 })
             })
@@ -289,6 +282,7 @@ impl RankedView<'_> {
     fn walk<M: Meter>(
         &self,
         query: &dyn Query,
+        mut expanded: ExpandedQuery<'_>,
         kept: &mut Kept,
         meter: &mut M,
     ) -> Result<(), TextSearchError>
@@ -301,9 +295,7 @@ impl RankedView<'_> {
         ))?;
         for segment in self.segments() {
             let segment = segment?;
-            // A scorer over a term range or an automaton (prefix, fuzzy)
-            // holds a bitset of the whole segment while it runs.
-            meter.scratch(u64::from(segment.reader.max_doc()).div_ceil(8))?;
+            expanded.look_up(segment.reader, meter)?;
             let mut scorer = weight.scorer(segment.reader, 1.0)?;
             let mut doc = scorer.doc();
             while doc != TERMINATED {

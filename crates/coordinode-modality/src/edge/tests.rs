@@ -1078,15 +1078,15 @@ fn instances_are_visited_in_order_with_own_writes_until_told_to_stop() {
     assert_eq!(asserted(&t), vec![vec![1], vec![2], vec![5]]);
 
     let mut seen = Vec::new();
+    let budget = QueryBudget::new(u64::MAX);
     LocalEdgeStore
         .for_each_discriminated(
             &t,
-            "ASSERTS",
-            a,
-            b,
+            &mut EdgeKeys::on(&budget),
+            ("ASSERTS", a, b),
             &PropertyType::Binary,
-            &QueryBudget::new(u64::MAX),
-            |id, _| {
+            &budget,
+            |id, _, _| {
                 let last = id == Value::Binary(vec![2]);
                 seen.push(id);
                 Ok::<_, StoreError>(if last {
@@ -1109,7 +1109,8 @@ fn a_visit_that_cannot_give_an_instance_is_refused() {
     assert_edges(&db, &[&[1, 2, 3]]);
     let t = db.read();
     let visit = |kind: &PropertyType, budget: &QueryBudget| {
-        LocalEdgeStore.for_each_discriminated(&t, "ASSERTS", a, b, kind, budget, |_, _| {
+        let (keys, pair) = (&mut EdgeKeys::on(budget), ("ASSERTS", a, b));
+        LocalEdgeStore.for_each_discriminated(&t, keys, pair, kind, budget, |_, _, _| {
             Ok::<_, StoreError>(ControlFlow::Continue(()))
         })
     };
@@ -1220,7 +1221,7 @@ fn an_instance_written_under_a_deletion_of_the_last_ones_is_not_orphaned() {
     };
     let delete_all = |t: &mut Transaction| {
         LocalEdgeStore
-            .delete_pair_instances(t, "ASSERTS", a, b)
+            .delete_pair_instances(t, "ASSERTS", a, b, &QueryBudget::new(u64::MAX))
             .expect("delete all");
         t.merge_adj_remove(&encode_adj_key_forward("ASSERTS", a), b.as_raw());
         t.merge_adj_remove(&encode_adj_key_reverse("ASSERTS", b), a.as_raw());
@@ -1264,10 +1265,15 @@ fn properties_are_written_and_read_of_the_one_instance_named() {
             .expect("put");
     });
     let mut r = db.read();
+    let budget = QueryBudget::new(u64::MAX);
+    // One reader's keys, whichever way the edge read before was identified.
+    let mut keys = EdgeKeys::on(&budget);
     let mut stored = |instance: &EdgeInstance| {
+        let mut held = budget.empty_charge();
         let bytes = LocalEdgeStore
-            .get_props_raw_tracked(&mut r, "ASSERTS", a, b, instance)
+            .get_props_raw_tracked(&mut r, &mut keys, ("ASSERTS", a, b), instance, &mut held)
             .expect("get")?;
+        assert_eq!(held.bytes(), bytes.len() as u64, "paid for what is copied");
         Some(coordinode_core::graph::edge::decode_edge_props(&bytes).expect("decode"))
     };
     assert_eq!(stored(&empty), Some(vec![(1, Value::Int(7))]));
@@ -1413,4 +1419,223 @@ fn put_edge_discriminated_rejects_unsupported_discriminator() {
             "Null is not a supported discriminator"
         );
     });
+}
+
+/// A posting list is paid for before it is read, with the room it has, the
+/// neighbours its own transaction added included, and is refused where it
+/// does not fit. Bug prevented: a list was charged after it was decoded.
+#[test]
+fn a_posting_list_is_paid_for_before_it_is_read() {
+    const PEERS: u64 = 5_000;
+    let db = open();
+    let hub = NodeId::from_raw(1);
+    db.write(|s, t| {
+        for peer in 0..PEERS {
+            s.put_edge(t, "KNOWS", hub, NodeId::from_raw(10 + peer), None)
+                .expect("put");
+        }
+    });
+    let held = PEERS * core::mem::size_of::<u64>() as u64;
+
+    let mut txn = db.read();
+    let ample = QueryBudget::new(u64::MAX);
+    let mut charge = ample.empty_charge();
+    let list = LocalEdgeStore
+        .posting_fwd(&txn, "KNOWS", hub, &mut charge)
+        .expect("read")
+        .expect("a list");
+    assert_eq!(list.len() as u64, PEERS);
+    assert_eq!(charge.bytes(), held);
+    assert!(ample.memory_peak() > held, "its packed form as well");
+
+    // One more moves the list to twice the room.
+    LocalEdgeStore
+        .put_edge(&mut txn, "KNOWS", hub, NodeId::from_raw(2), None)
+        .expect("put");
+    let mut charge = ample.empty_charge();
+    let list = LocalEdgeStore
+        .posting_fwd(&txn, "KNOWS", hub, &mut charge)
+        .expect("read")
+        .expect("a list");
+    assert_eq!(list.len() as u64, PEERS + 1);
+    assert_eq!(charge.bytes(), 2 * held);
+
+    let short = QueryBudget::new(held - 1);
+    let mut charge = short.empty_charge();
+    let refused = LocalEdgeStore.posting_fwd(&txn, "KNOWS", hub, &mut charge);
+    assert!(
+        matches!(refused, Err(StoreError::Budget(BudgetStop::Memory { .. }))),
+        "{refused:?}"
+    );
+    assert_eq!(charge.bytes(), 0);
+}
+
+/// The keys a read is made by take as much as the name of the type is long,
+/// twice that when all of it is escaped, and are paid for before they are
+/// made: without room for them the read is refused and nothing stays charged,
+/// with room for them once it answers, whether its transaction has written or
+/// not, and what stays charged is what it gave. Bug prevented: the keys were
+/// made with nothing paid for them.
+#[test]
+fn the_keys_of_a_read_are_paid_for_before_they_are_made() {
+    type Read<'r> = &'r dyn Fn(&mut Transaction, &mut MemoryCharge<'_>) -> StoreResult<bool>;
+    /// What a read takes beside the keys: far less than one of them.
+    const REST: usize = 8 << 10;
+    let long = ":\u{1}".repeat(10_000);
+    let long = long.as_str();
+    let db = open();
+    let from = NodeId::from_raw(10);
+    let [sole, timed, told] = [20, 21, 22].map(NodeId::from_raw);
+    let id = Value::Binary(vec![7]);
+    let identified = EdgeInstance::IdentifiedBy(id.clone());
+    db.write(|s, t| {
+        s.put_edge(t, long, from, sole, Some(&props_with(1, 1)))
+            .expect("one");
+        s.put_edge_temporal(t, long, from, timed, 5, &props_with(1, 2))
+            .expect("a version");
+        s.put_edge_discriminated(t, long, from, told, &id, &props_with(1, 3))
+            .expect("an instance");
+    });
+
+    let props = |to: NodeId, instance: EdgeInstance| {
+        move |t: &mut Transaction, paid: &mut MemoryCharge<'_>| {
+            let keys = &mut EdgeKeys::on(paid.budget());
+            let read = LocalEdgeStore::props_charged(t, keys, (long, from, to), &instance, paid)?;
+            let held = read.as_ref().map_or(0, edge_props_held_bytes);
+            assert_eq!(paid.bytes(), held, "what is read alone");
+            Ok(read.is_some())
+        }
+    };
+    let raw = |t: &mut Transaction, paid: &mut MemoryCharge<'_>| {
+        let (keys, pair) = (&mut EdgeKeys::on(paid.budget()), (long, from, sole));
+        let read =
+            LocalEdgeStore.get_props_raw_tracked(t, keys, pair, &EdgeInstance::Sole, paid)?;
+        let held = read.as_ref().map_or(0, Vec::len);
+        assert_eq!(paid.bytes(), held as u64, "what is read alone");
+        Ok(read.is_some())
+    };
+    let out = |t: &mut Transaction, paid: &mut MemoryCharge<'_>| {
+        let list = LocalEdgeStore.posting_fwd(t, long, from, paid)?;
+        Ok(list.is_some_and(|list| list.len() == 3))
+    };
+    let back = |t: &mut Transaction, paid: &mut MemoryCharge<'_>| {
+        let list = LocalEdgeStore.posting_rev(t, long, sole, paid)?;
+        Ok(list.is_some_and(|list| list.len() == 1))
+    };
+    let versions = |upper: Option<i64>| {
+        move |t: &mut Transaction, paid: &mut MemoryCharge<'_>| {
+            let (keys, pair) = (&mut EdgeKeys::on(paid.budget()), (long, from, timed));
+            let found = LocalEdgeStore.scan_versions_raw_tracked(t, keys, pair, upper, paid)?;
+            Ok(found.len() == 1)
+        }
+    };
+    let instances = |t: &mut Transaction, paid: &mut MemoryCharge<'_>| {
+        let mut seen = 0;
+        let kind = &PropertyType::Binary;
+        let budget = paid.budget();
+        let (keys, pair) = (&mut EdgeKeys::on(budget), (long, from, told));
+        LocalEdgeStore.for_each_discriminated(t, keys, pair, kind, budget, |_, _, _| {
+            seen += 1;
+            Ok::<_, StoreError>(ControlFlow::Continue(()))
+        })?;
+        Ok(seen == 1)
+    };
+
+    let one = props(sole, EdgeInstance::Sole);
+    let version = props(timed, EdgeInstance::StartingAt(5));
+    let instance = props(told, identified);
+    let (all, until) = (versions(None), versions(Some(9)));
+    let prefix = edgeprop_instance_key_len(long, 0);
+    let dated = edgeprop_instance_key_len(long, 8);
+    let told_apart = discriminated_edgeprop_key_len(long, &id).expect("a binary");
+    let sole_key = coordinode_core::graph::edge::edgeprop_key_len(long);
+    // The keys, and the stored key of the record a range hands over.
+    let reads: [(&str, Read<'_>, usize, usize); 9] = [
+        ("one", &one, sole_key, 0),
+        ("a version", &version, dated, 0),
+        ("an instance", &instance, told_apart, 0),
+        ("as stored", &raw, sole_key, 0),
+        ("out", &out, adj_key_len(long, AdjDirection::Out), 0),
+        ("in", &back, adj_key_len(long, AdjDirection::In), 0),
+        ("all versions", &all, 2 * prefix, dated),
+        ("versions until", &until, prefix + dated, dated),
+        ("all instances", &instances, 2 * prefix, told_apart),
+    ];
+    for written in [false, true] {
+        let mut t = db.read();
+        if written {
+            // A record of another type: only one with properties is staged.
+            LocalEdgeStore
+                .put_edge(&mut t, "OTHER", from, sole, Some(&props_with(1, 4)))
+                .expect("put");
+        }
+        assert_eq!(t.write_buffer_is_empty(), !written);
+        for (what, read, keys, stored) in reads {
+            let what = format!("{what}, written: {written}");
+            let short = QueryBudget::new(keys as u64 - 1);
+            let mut paid = short.empty_charge();
+            let refused = read(&mut t, &mut paid);
+            assert!(
+                matches!(refused, Err(StoreError::Budget(BudgetStop::Memory { .. }))),
+                "{what}: {refused:?} without room for the keys"
+            );
+            assert_eq!(paid.bytes(), 0, "{what}");
+            drop(paid);
+            assert_eq!(short.memory_used(), 0, "{what}");
+
+            let enough = QueryBudget::new((keys + stored + REST) as u64);
+            let mut paid = enough.empty_charge();
+            assert!(read(&mut t, &mut paid).expect(&what), "{what}");
+            assert_eq!(enough.memory_used(), paid.bytes(), "{what}");
+        }
+    }
+}
+
+/// The value an instance is identified by is paid for before it is made, and
+/// a visitor that keeps it takes that payment over: it is paid for once
+/// however many are kept, and one dropped pays for the next.
+#[test]
+fn a_kept_discriminator_is_paid_for_once() {
+    const LEN: usize = 32 << 10;
+    const EDGES: u8 = 4;
+    let db = open();
+    let (a, b) = pair();
+    let ids: Vec<Vec<u8>> = (0..EDGES).map(|i| vec![i; LEN]).collect();
+    assert_edges(&db, &ids.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    let t = db.read();
+    let visit = |keep: bool, budget: &QueryBudget| {
+        let mut held = budget.empty_charge();
+        let mut kept = Vec::new();
+        LocalEdgeStore
+            .for_each_discriminated(
+                &t,
+                &mut EdgeKeys::on(budget),
+                ("ASSERTS", a, b),
+                &PropertyType::Binary,
+                budget,
+                |id, paid, _| {
+                    assert_eq!(paid.bytes(), LEN as u64);
+                    if keep {
+                        paid.transfer(id.allocated_bytes(), &mut held)
+                            .expect("what the value allocated");
+                        kept.push(id);
+                    }
+                    Ok::<_, StoreError>(ControlFlow::Continue(()))
+                },
+            )
+            .map(|()| (kept.len(), held.bytes()))
+    };
+    // The values, and the stored form of the one that is read.
+    let room = |values: u8| (LEN * (usize::from(values) + 1) + 1024) as u64;
+    let all = visit(true, &QueryBudget::new(room(EDGES))).expect("room for every value once");
+    assert_eq!(all, (usize::from(EDGES), LEN as u64 * u64::from(EDGES)));
+    let none = visit(false, &QueryBudget::new(room(1))).expect("room for one at a time");
+    assert_eq!(none, (0, 0));
+    for (keep, values) in [(true, EDGES - 1), (false, 0)] {
+        let short = visit(keep, &QueryBudget::new(room(values)));
+        assert!(
+            matches!(short, Err(StoreError::Budget(BudgetStop::Memory { .. }))),
+            "{short:?}"
+        );
+    }
 }

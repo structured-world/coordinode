@@ -19,6 +19,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use coordinode_core::budget::{BatchedWork, BudgetStop, MemoryCharge, reserve_charged};
 use coordinode_core::operations::{TransactionSnapshot, TransactionsView};
 use coordinode_core::txn::command::{
     ActingContext, ExpectedVersion, TimeoutOutcome, TransactionId,
@@ -175,7 +176,7 @@ pub struct RollbackOptions<'a> {
 struct Context {
     id: TransactionId,
     /// `None` while a command runs on it.
-    state: Option<TransactionState>,
+    state: Option<Box<TransactionState>>,
     begun: Instant,
     touched: Instant,
     /// The statements run so far, the intent a commit binds.
@@ -482,7 +483,7 @@ impl Registry {
     fn check_in(
         &self,
         id: &TransactionId,
-        state: TransactionState,
+        state: Box<TransactionState>,
         chain: IntentDigest,
     ) -> Result<(), DatabaseError> {
         let mut contexts = self.contexts.lock();
@@ -531,7 +532,7 @@ impl Registry {
         chain: IntentDigest,
         max_bytes: usize,
         rows: Vec<Row>,
-        state: Option<TransactionState>,
+        state: Option<Box<TransactionState>>,
     ) -> Result<Vec<Row>, DatabaseError> {
         let Some(mut state) = state else {
             self.end(&id, TransactionEnd::StatementFailed);
@@ -604,14 +605,20 @@ impl Registry {
 }
 
 impl TransactionsView for Registry {
-    fn transactions(&self) -> Vec<TransactionSnapshot> {
+    fn transactions(
+        &self,
+        paid: &mut MemoryCharge<'_>,
+    ) -> Result<Vec<TransactionSnapshot>, BudgetStop> {
         let now = Instant::now();
         let timeout = *self.idle_timeout.lock();
-        self.contexts
-            .lock()
-            .values()
-            .map(|context| TransactionSnapshot {
-                transaction: context.id.to_string(),
+        let mut work = BatchedWork::new(paid.budget());
+        let contexts = self.contexts.lock();
+        let mut listed = Vec::new();
+        reserve_charged(&mut listed, contexts.len(), paid)?;
+        for context in contexts.values() {
+            work.add(1)?;
+            listed.push(TransactionSnapshot {
+                transaction: context.id,
                 timeout_outcome: context.timeout_outcome,
                 age_ms: now.duration_since(context.begun).as_millis() as u64,
                 // A context a command runs on is never reaped.
@@ -619,8 +626,11 @@ impl TransactionsView for Registry {
                     let idle = now.duration_since(context.touched);
                     timeout.checked_sub(idle).unwrap_or_default().as_millis() as u64
                 }),
-            })
-            .collect()
+            });
+        }
+        drop(contexts);
+        work.finish()?;
+        Ok(listed)
     }
 }
 
@@ -677,7 +687,7 @@ pub fn draw_transaction_id() -> TransactionId {
 
 /// A context taken for one command.
 struct CheckedOut {
-    state: TransactionState,
+    state: Box<TransactionState>,
     chain: IntentDigest,
     read_concern: ReadConcernLevel,
     write_concern: WriteConcern,
@@ -726,7 +736,7 @@ impl TakenTransaction {
     pub(super) fn finish(
         self,
         rows: Vec<Row>,
-        state: Option<TransactionState>,
+        state: Option<Box<TransactionState>>,
     ) -> Result<Vec<Row>, DatabaseError> {
         self.registry
             .finish_statement(self.id, self.chain, self.max_bytes, rows, state)
@@ -756,7 +766,7 @@ impl Committed {
 
 /// A context removed to commit it.
 struct Finished {
-    state: TransactionState,
+    state: Box<TransactionState>,
     chain: IntentDigest,
     read_concern: ReadConcernLevel,
     write_concern: WriteConcern,
@@ -944,7 +954,7 @@ impl Database {
         let now = Instant::now();
         let context = Context {
             id,
-            state: Some(state),
+            state: Some(Box::new(state)),
             begun: now,
             touched: now,
             chain: crate::operation::EMPTY_CHAIN,
@@ -1015,13 +1025,15 @@ impl Database {
     ) -> Result<R, DatabaseError> {
         let actor = host_actor(None);
         let checked = self.interactive.check_out(&id, &actor, None)?;
+        // The state goes back into the allocation it is parked in.
+        let (state, home) = Box::take(checked.state);
         let mut txn = coordinode_storage::engine::transaction::Transaction::resume(
             &self.engine,
             Some(&self.oracle),
-            checked.state,
+            state,
         );
         let staged = stage(&mut txn);
-        let state = txn.take_state();
+        let state = Box::write(home, txn.take_state());
         self.interactive.check_in(&id, state, checked.chain)?;
         staged
     }
@@ -1118,7 +1130,7 @@ impl Database {
                 super::Advice::Record(None),
                 params,
                 &session,
-                TxnMode::Interactive(Box::new(state)),
+                TxnMode::Interactive(state),
                 &mut None,
                 None,
                 HandBack::Waits {
@@ -1145,7 +1157,7 @@ impl Database {
             Some(HandedBack::InView(in_view)) => Ok(StatementInTransaction::InView {
                 in_view,
                 rows,
-                state: out_state.map(Box::new),
+                state: out_state,
                 taken: taken(),
             }),
             // Only a statement that commits itself is admitted again.
@@ -1294,19 +1306,17 @@ impl Database {
         let mut txn = coordinode_storage::engine::transaction::Transaction::resume(
             &self.engine,
             Some(&self.oracle),
-            state,
+            *state,
         );
         if let Some(overlap) = wait.overlap {
             txn.wait_for_overlapping_commits(overlap);
         }
         // The commit's waits end with the command's own time and its
         // cancellation; no memory limit of its own.
-        if wait.until.is_some() || wait.cancel.is_some() {
-            txn.charge_writes_to(Some(super::statement_budget(
-                u64::MAX,
-                wait.until,
-                wait.cancel.cloned(),
-            )));
+        let budget = (wait.until.is_some() || wait.cancel.is_some())
+            .then(|| super::statement_budget(u64::MAX, wait.until, wait.cancel.cloned()));
+        if budget.is_some() {
+            txn.charge_writes_to(budget.clone());
         }
         if let Some(descriptor) = operation {
             let principal = txn.actor().cloned();
@@ -1321,6 +1331,7 @@ impl Database {
             &self.engine,
             &fields,
             Some(&self.vector_index_registry),
+            budget.as_deref(),
         )?;
         let commit_ctx = coordinode_storage::engine::transaction::CommitContext {
             write_concern: &write_concern,

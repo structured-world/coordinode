@@ -47,9 +47,16 @@ pub struct ConstraintRequest {
 impl ConstraintRequest {
     /// The name the constraint is published under.
     pub fn resolved_name(&self) -> String {
-        self.name
-            .clone()
-            .unwrap_or_else(|| derived_constraint_name(&self.label, &self.properties, &self.kind))
+        let parts = constraint_name_parts(
+            self.name.as_deref(),
+            &self.label,
+            &self.properties,
+            &self.kind,
+        );
+        // Exactly the room it takes, which its statement paid for.
+        let mut name = String::with_capacity(parts.clone().map(str::len).sum());
+        name.extend(parts);
+        name
     }
 
     /// The requirement, as the catalog would hold it once active.
@@ -226,20 +233,31 @@ pub fn stage_index_build(
     Ok(def)
 }
 
-/// The name a constraint declared without one gets: its label, properties
-/// and kind, so repeating the declaration names the same constraint.
-pub fn derived_constraint_name(
-    label: &str,
-    properties: &[String],
+/// The name a constraint is published under, piece by piece: `name`, or for
+/// one declared without any its label, properties and kind joined by `_`, so
+/// repeating the declaration names the same constraint.
+pub fn constraint_name_parts<'c>(
+    name: Option<&'c str>,
+    label: &'c str,
+    properties: &'c [String],
     kind: &ConstraintKind,
-) -> String {
+) -> impl Iterator<Item = &'c str> + Clone {
     let suffix = match kind {
         ConstraintKind::Unique => "unique",
         ConstraintKind::NotNull => "not_null",
         ConstraintKind::NodeKey => "node_key",
         ConstraintKind::Type(_) => "type",
     };
-    format!("{label}_{}_{suffix}", properties.join("_"))
+    let properties = properties.iter().enumerate().flat_map(|(at, property)| {
+        let joined = if at == 0 { "" } else { "_" };
+        [joined, property.as_str()]
+    });
+    let derived = [label, "_"]
+        .into_iter()
+        .chain(properties)
+        .chain(["_", suffix]);
+    name.into_iter()
+        .chain(name.is_none().then_some(derived).into_iter().flatten())
 }
 
 /// The repair `ON DUPLICATE RENAME target` lets the build of a unique index

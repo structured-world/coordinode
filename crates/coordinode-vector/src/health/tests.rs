@@ -216,3 +216,25 @@ fn encode_decode_round_trip() {
         }
     }
 }
+
+/// Only a turn to ready or offline is told to those waiting for a build to
+/// end; its progress, its handover and the watermark wake nobody, and neither
+/// does a handover a newer build has undone.
+#[test]
+fn only_an_ended_build_is_told_to_its_waiters() {
+    let h = HealthSignal::new_rebuilding();
+    let start = h.turned().seen();
+    h.report_rebuild_progress(0.5, 10);
+    h.advance_indexed_hlc(7);
+    assert!(!h.mark_ready_after_handover(), "not handed over");
+    h.hand_over();
+    assert_eq!(h.turned().seen(), start);
+
+    assert!(h.mark_ready_after_handover());
+    assert_eq!(h.turned().seen(), start + 1);
+    h.report_rebuild_progress(0.0, 0);
+    h.mark_offline("disk_io");
+    assert_eq!(h.turned().seen(), start + 2);
+    h.mark_ready();
+    assert_eq!(h.turned().seen(), start + 3);
+}

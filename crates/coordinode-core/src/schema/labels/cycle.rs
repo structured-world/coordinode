@@ -16,6 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::LabelDeclarationError;
+use super::graph::{GROWTH, Graph, bytes};
 use crate::budget::{BatchedWork, BudgetStop, QueryBudget};
 use crate::index::identity::GenerationId;
 use crate::schema::definition::ImplicationOutcomes;
@@ -24,11 +25,6 @@ use crate::schema::definition::ImplicationOutcomes;
 type Outcome = (GenerationId, bool);
 /// The outcomes a way rests on, in the operations' order.
 type Outcomes = SmallVec<[Outcome; 2]>;
-
-/// What an item takes in a container that grows by doubling, in sizes of the
-/// item: the old half is held while it moves, and a hash table is never more
-/// than 7/8 full.
-const GROWTH: usize = 4;
 
 /// How one of `labels` comes to imply itself under some outcome of the
 /// candidates on the way, as the error refusing its definition; `None` when
@@ -51,38 +47,36 @@ const GROWTH: usize = 4;
 pub fn implication_cycle<'l, E: From<BudgetStop>>(
     labels: impl IntoIterator<Item = &'l str>,
     budget: &QueryBudget,
-    implied_by: impl FnMut(&str) -> Result<Option<ImplicationOutcomes>, E>,
+    mut implied_by: impl FnMut(&str) -> Result<Option<ImplicationOutcomes>, E>,
 ) -> Result<Option<LabelDeclarationError>, E> {
     let mut work = BatchedWork::new(budget);
-    let (graph, asked) = Graph::reached(labels, &mut work, implied_by)?;
+    let (graph, asked) = Graph::<Option<Outcome>>::reached(
+        labels,
+        &mut work,
+        move |label, meet| -> Result<(), E> {
+            let implications = implied_by(label)?;
+            for (implied, when) in implications
+                .iter()
+                .flat_map(ImplicationOutcomes::by_outcome)
+            {
+                meet(implied, when)?;
+            }
+            Ok(())
+        },
+    )?;
     let component = graph.components(&mut work)?;
     let contradictory = graph.contradictory(&component, &mut work)?;
     for label in 0..asked {
         let way = graph.way_back(label, &component, &contradictory, &mut work)?;
         if let Some(path) = way {
             return Ok(Some(LabelDeclarationError::ImpliesItself {
-                label: graph.names[label].clone(),
+                label: graph.met.names_of([label]).concat(),
                 path,
             }));
         }
     }
     work.finish()?;
     Ok(None)
-}
-
-/// One label's implication of another, with the outcome it takes, if any.
-#[derive(Clone, Copy)]
-struct Implication {
-    to: usize,
-    when: Option<Outcome>,
-}
-
-/// The labels reached, by number, and what each implies.
-struct Graph {
-    names: Vec<String>,
-    /// Where each label's implications begin, and where the last one's end.
-    starts: Vec<usize>,
-    implications: Vec<Implication>,
 }
 
 /// The labels that start, or that end, implications with one operation.
@@ -110,11 +104,6 @@ struct Step {
     outcomes: Outcomes,
 }
 
-fn bytes(count: usize, size: usize) -> u64 {
-    // Sizes of what is held in memory already: far below the type's end.
-    (count * size) as u64
-}
-
 /// Take the component of `root`, the first of it met, off `open`: the labels
 /// met since that are in no component yet, and `root` itself.
 fn close_component(root: usize, open: &mut Vec<usize>, component: &mut [usize]) {
@@ -126,68 +115,12 @@ fn close_component(root: usize, open: &mut Vec<usize>, component: &mut [usize]) 
     }
 }
 
-impl Graph {
-    /// The graph `labels` reach, and how many of them there are: they are
-    /// its first.
-    fn reached<'l, E: From<BudgetStop>>(
-        labels: impl IntoIterator<Item = &'l str>,
-        work: &mut BatchedWork<'_>,
-        mut implied_by: impl FnMut(&str) -> Result<Option<ImplicationOutcomes>, E>,
-    ) -> Result<(Self, usize), E> {
-        let mut numbers: FxHashMap<String, usize> = FxHashMap::default();
-        let mut graph = Self {
-            names: Vec::new(),
-            starts: vec![0],
-            implications: Vec::new(),
-        };
-        for label in labels {
-            graph.number(label, &mut numbers, work)?;
-        }
-        let asked = graph.names.len();
-        // Each label met is read once, in the order it was met.
-        while let Some(label) = graph.names.get(graph.starts.len() - 1) {
-            let implications = implied_by(label)?;
-            for (implied, when) in implications
-                .iter()
-                .flat_map(ImplicationOutcomes::by_outcome)
-            {
-                work.add(1)?;
-                let to = graph.number(implied, &mut numbers, work)?;
-                work.reserve(bytes(GROWTH, size_of::<Implication>()))?;
-                graph.implications.push(Implication { to, when });
-            }
-            graph.starts.push(graph.implications.len());
-        }
-        Ok((graph, asked))
-    }
-
-    /// The number of `label`, given now if it is met for the first time.
-    fn number(
-        &mut self,
-        label: &str,
-        numbers: &mut FxHashMap<String, usize>,
-        work: &mut BatchedWork<'_>,
-    ) -> Result<usize, BudgetStop> {
-        if let Some(&known) = numbers.get(label) {
-            return Ok(known);
-        }
-        let kept = GROWTH * (2 * size_of::<String>() + 2 * size_of::<usize>());
-        work.reserve(bytes(1, kept + 2 * label.len()))?;
-        let number = self.names.len();
-        self.names.push(label.into());
-        numbers.insert(label.into(), number);
-        Ok(number)
-    }
-
-    fn of(&self, label: usize) -> &[Implication] {
-        &self.implications[self.starts[label]..self.starts[label + 1]]
-    }
-
+impl Graph<Option<Outcome>> {
     /// The component of each label: two labels share one when a way leads
     /// from each to the other, whatever it rests on.
     fn components(&self, work: &mut BatchedWork<'_>) -> Result<Vec<usize>, BudgetStop> {
         const NONE: usize = usize::MAX;
-        let count = self.names.len();
+        let count = self.met.len();
         work.reserve(bytes(count, 6 * size_of::<usize>()))?;
         // When each label was met, from 1, and the earliest it leads back to.
         let mut met = vec![0; count];
@@ -242,7 +175,7 @@ impl Graph {
         work: &mut BatchedWork<'_>,
     ) -> Result<FxHashSet<(usize, GenerationId)>, BudgetStop> {
         let mut changed: FxHashMap<(usize, GenerationId), [Labels; 2]> = FxHashMap::default();
-        for label in 0..self.names.len() {
+        for label in 0..self.met.len() {
             for implication in self.of(label) {
                 work.add(1)?;
                 let within = component[label];
@@ -312,11 +245,11 @@ impl Graph {
                     let mut path = Vec::new();
                     let mut step = now;
                     while step != 0 {
-                        path.push(self.names[steps[step].at].clone());
+                        path.push(steps[step].at);
                         step = steps[step].from;
                     }
                     path.reverse();
-                    return Ok(Some(path));
+                    return Ok(Some(self.met.names_of(path)));
                 }
                 // Reached resting on nothing, it leads wherever it does
                 // resting on something.

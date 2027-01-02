@@ -2,15 +2,18 @@
 //! none is crossed twice (see [`RepeatGuard`]). They travel in the rows
 //! between the steps, under a name no query can use.
 
+use coordinode_core::budget::MemoryCharge;
 use coordinode_core::graph::types::{PathRel, PathValue, Value};
 
-use super::{RowSource, SourcedHop, path_rel};
-use crate::executor::row::Row;
+use super::{ExecutionError, RowSource, SourcedHop, list_bytes, path_rel};
+use crate::executor::evaluated::allocated;
+use crate::executor::row::{Row, keep_column};
 use crate::planner::repeats::{PassedOn, RepeatGuard};
 
 /// What the relationships passed on are bound to. No query can bind it: a
-/// quoted name holds any character but a backtick.
-const PASSED_ON: &str = "``crossed";
+/// quoted name holds any character but a backtick. Neither is it a column
+/// kept beside a value: such a one ends with the value's name.
+const PASSED_ON: &str = "`crossed`";
 
 /// Take out of `row` what the earlier steps passed on, for a step guarded by
 /// `guard`. One without a guard leaves it, for a later step.
@@ -72,49 +75,95 @@ impl PassedOn {
     }
 }
 
+/// What the relationships of a list allocate beside it.
+fn contents(rels: &[PathRel]) -> u64 {
+    rels.iter()
+        .map(|rel| rel.edge_type.len() as u64 + rel.discriminator.as_ref().map_or(0, allocated))
+        .sum()
+}
+
 impl RowSource<'_> {
     /// Bind in `row`, one of a single hop, what the later steps have to skip.
-    pub(super) fn pass_on_hop(self, row: &mut Row, crossed: SourcedHop) {
-        if self.params.repeat_guard.passes_on.takes(crossed) {
-            let own = path_rel(crossed, self.params.edge_types, self.crossed);
-            self.pass_on(row, &[own]);
-        } else {
-            self.pass_on(row, &[]);
-        }
+    /// `paid` pays for it before it is made.
+    pub(super) fn pass_on_hop(
+        self,
+        row: &mut Row,
+        crossed: SourcedHop,
+        paid: &mut MemoryCharge<'_>,
+    ) -> Result<(), ExecutionError> {
+        let edge_types = self.params.edge_types;
+        let (_, hop) = crossed;
+        let own = self.params.repeat_guard.passes_on.takes(crossed).then(|| {
+            let held = edge_types.get(hop.edge_type).map_or(0, String::len) as u64
+                + hop.discriminator(self.crossed).map_or(0, allocated);
+            let made = move || path_rel(crossed, edge_types, self.crossed);
+            (held, core::iter::once_with(made))
+        });
+        self.pass_on(row, own, paid)
     }
 
     /// Bind in `rows`, those of a path that ends with `last`, its `route`
     /// where the pattern names it, and what the later steps have to skip.
+    /// `paid` pays for each copy before it is made; the route pays for itself.
     pub(super) fn bind_route(
         self,
         rows: &mut [Row],
         last: SourcedHop,
-        route: impl FnOnce() -> PathValue,
-    ) {
-        let params = self.params;
+        route: impl FnOnce(&mut MemoryCharge<'_>) -> Result<PathValue, ExecutionError>,
+        paid: &mut MemoryCharge<'_>,
+    ) -> Result<(), ExecutionError> {
         // A path of several hops is passed on whole or not at all.
-        let passed = params.repeat_guard.passes_on.takes(last);
-        let needed = !rows.is_empty() && (passed || params.path_variable.is_some());
-        let route = needed.then(route);
-        let own = route.as_ref().filter(|_| passed);
-        for row in rows {
-            if let (Some(name), Some(path)) = (params.path_variable, &route) {
-                row.insert(name.to_string(), Value::Path(path.clone()));
-            }
-            self.pass_on(row, own.map_or(&[], |path| &path.rels));
+        let passed = self.params.repeat_guard.passes_on.takes(last);
+        let named = self.params.path_variable;
+        let mut route = match !rows.is_empty() && (passed || named.is_some()) {
+            true => Some(route(paid)?),
+            false => None,
+        };
+        for row in &mut *rows {
+            let own = route.as_ref().filter(|_| passed);
+            let own = own.map(|path| (contents(&path.rels), path.rels.iter().cloned()));
+            self.pass_on(row, own, paid)?;
         }
+        let Some(path) = route.take().map(Value::Path) else {
+            return Ok(());
+        };
+        let held = allocated(&path);
+        let (Some(name), Some((last, others))) = (named, rows.split_last_mut()) else {
+            // Made only to be passed on.
+            drop(path);
+            paid.shrink(held);
+            return Ok(());
+        };
+        for row in others {
+            paid.grow(held)?;
+            keep_column(row, name, path.clone(), paid)?;
+        }
+        keep_column(last, name, path, paid)?;
+        Ok(())
     }
 
     /// Bind in `row` what the later steps have to skip: what the earlier ones
-    /// passed on, and `own`, the relationships of this one.
-    pub(super) fn pass_on(self, row: &mut Row, own: &[PathRel]) {
-        if self.params.repeat_guard.ends || (self.earlier.is_empty() && own.is_empty()) {
-            return;
+    /// passed on, and `own`, the relationships of this one, after what they
+    /// allocate beside their list.
+    fn pass_on(
+        self,
+        row: &mut Row,
+        own: Option<(u64, impl ExactSizeIterator<Item = PathRel>)>,
+        paid: &mut MemoryCharge<'_>,
+    ) -> Result<(), ExecutionError> {
+        if self.params.repeat_guard.ends || (self.earlier.is_empty() && own.is_none()) {
+            return Ok(());
         }
-        let path = PathValue {
-            nodes: Vec::new(),
-            rels: [self.earlier, own].concat(),
-        };
-        row.insert(PASSED_ON.to_string(), Value::Path(path));
+        let (held, added) = own
+            .as_ref()
+            .map_or((0, 0), |(held, own)| (*held, own.len()));
+        let count = self.earlier.len() + added;
+        paid.grow(list_bytes::<PathRel>(count) + contents(self.earlier) + held)?;
+        let mut rels = Vec::with_capacity(count);
+        rels.extend_from_slice(self.earlier);
+        rels.extend(own.into_iter().flat_map(|(_, own)| own));
+        let nodes = Vec::new();
+        keep_column(row, PASSED_ON, Value::Path(PathValue { nodes, rels }), paid)?;
+        Ok(())
     }
 }

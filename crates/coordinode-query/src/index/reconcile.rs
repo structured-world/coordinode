@@ -455,8 +455,9 @@ impl Reconcile<'_> {
         let mut in_force = CatalogMembership::at(self.engine, view).charged_to(budget);
         let mut candidate = CatalogMembership::candidates_at(self.engine, view).charged_to(budget);
         let projection = Projection::of(placing, self.interner, budget)?;
+        let mut held = budget.empty_charge();
         let page =
-            LocalNodeStore.prefix_scan_paged_charged(txn, prefix, start_after, size, budget)?;
+            LocalNodeStore.prefix_scan_paged_charged(txn, prefix, start_after, size, &mut held)?;
         charge(budget, page.rows.len() * core::mem::size_of::<Vec<u8>>())?;
         let mut read = Vec::with_capacity(page.rows.len());
         let mut placed = 0u64;
@@ -687,7 +688,7 @@ impl Fold<'_> {
             dropped += u64::from(empty);
             if let (Some(registry), Some(folded)) = (self.registry, next_def) {
                 registry
-                    .register_published(self.engine, folded)
+                    .register_published(self.engine, folded.id)
                     .map_err(StoreError::from)?;
             }
             drop(committing);
@@ -872,15 +873,17 @@ pub fn propose_parts_txn(
             scope.admit_beside(engine, txn, part)?;
         }
     }
+    let mut parts = budget.get().empty_charge();
     for def in on_affected {
-        let labels: Vec<&(LabelId, String)> = match def.index_type {
-            IndexType::Labels => affected.iter().collect(),
+        let labels = match def.index_type {
+            IndexType::Labels => affected,
+            // Each label is affected once.
             _ => affected
                 .iter()
-                .filter(|(_, name)| *name == def.label)
-                .collect(),
+                .find(|(_, name)| *name == def.label)
+                .map_or(&[][..], std::slice::from_ref),
         };
-        let Some((_, name)) = labels.first().copied() else {
+        let Some((_, name)) = labels.first() else {
             continue;
         };
         match def.index_type {
@@ -900,7 +903,11 @@ pub fn propose_parts_txn(
         // The definition the parts are proposed on is the one read here with
         // its version: a build or a fold may have moved it since the listing,
         // which only named it. One dropped since keeps no parts.
-        let Some((mut def, version)) = indexes.definition_versioned(def.id)? else {
+        // The definition before went with its parts.
+        parts.shrink(parts.bytes());
+        let Some((mut def, version)) =
+            indexes.definition_for_placement_versioned(def.id, &mut parts)?
+        else {
             continue;
         };
         // The commit rewrites the definition as read here while that version
@@ -915,7 +922,9 @@ pub fn propose_parts_txn(
         } else {
             indexes.build_on_definition_txn(txn, def.id, version)?;
         }
+        coordinode_core::budget::reserve_charged(&mut def.selection, 2 * labels.len(), &mut parts)?;
         for &(label, ref name) in labels {
+            budget.get().work(1 + def.selection.len() as u64)?;
             // An earlier change keeps parts until its fold brings them back
             // to the index's own entries, whether it is still certified or
             // already concluded. Only the second is a matter of waiting for
@@ -963,7 +972,7 @@ pub fn register_parts_of(
         LocalIndexStore::new(engine).definitions_with_part(|p| p.operation == operation, budget)?
     {
         registry
-            .register_published(engine, def)
+            .register_published(engine, def.id)
             .map_err(StoreError::from)?;
     }
     Ok(())

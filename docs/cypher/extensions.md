@@ -97,6 +97,8 @@ dropped. Without either, the wait is the server's `vector_build_wait_ms`
 applies to an embedded database and to a client's Session stream, each of
 which is one session; a unary call has none and names its bound in the hint
 or in its request (see [Session settings](./reference.md#session-settings-set)).
+The deadline of the call and its cancellation end the wait earlier, each with
+its own error; the build goes on and serves the next reader.
 
 A backfill that aborts (panic, write error) lands the index in the `Failed`
 state, and a search that goes to the index is an error regardless of policy. So
@@ -987,7 +989,7 @@ Edge triggers and node triggers occupy separate index namespaces:
 | Event | Node — fires on | Edge — fires on |
 |-------|-----------------|-----------------|
 | `CREATE` | `CREATE (n:Label ...)`, `MERGE (n:Label)` create branch, `UPSERT MATCH ... ON CREATE`, `DETACH DOCUMENT` (promoted node) | `CREATE (a)-[:TYPE ...]->(b)`, `MERGE (a)-[:TYPE]->(b)` create branch, `UPSERT MATCH ... ON CREATE`, `DETACH DOCUMENT` (connecting edge) |
-| `UPDATE` | `SET n.prop = ...`, `REMOVE n.prop`, `REMOVE n:Label`, `MERGE NODES (a, b) INTO target` (target's merged record) (one firing per node per statement, regardless of how many items) | `SET r.prop = ...` (one firing per matched edge per statement; `SET r += {...}` is a no-op in the current executor and does NOT fire) |
+| `UPDATE` | `SET n.prop = ...`, `REMOVE n.prop`, `REMOVE n:Label`, `MERGE NODES (a, b) INTO target` (target's merged record) (one firing per mutation: several items of one clause that change the node bound in a row fire once, while each further row or clause that changes the node is a mutation of its own and fires again) | `SET r.prop = ...` (one firing per mutation, as for a node; `SET r += {...}` is a no-op in the current executor and does NOT fire) |
 | `DELETE` | `DELETE n` / `DETACH DELETE n`, source node of `ATTACH DOCUMENT`, non-surviving node of `MERGE NODES` | `DELETE r`, every edge removed by `DETACH DELETE` on an endpoint, every orphan edge removed by `ATTACH DOCUMENT` source cleanup, every orphan edge on `MERGE NODES` non-survivor |
 
 **Trigger body parameters:**
@@ -1051,14 +1053,17 @@ native, replicated, and cluster-safe; CoordiNode's `CASCADE_LIMIT` /
 
 ### SET ON VIOLATION SKIP 🔷
 
-Skip nodes that would violate schema constraints, continue with the rest.
+Skip rows whose change the declared schema refuses, and continue with the rest.
 
 ```cypher
--- Update users; silently skip those whose email would violate unique constraint
+// Update users; skip those whose age does not fit the type declared for it
 MATCH (u:User)
-WHERE u.legacy = true
-SET u.email = u.username + '@migrated.example.com' ON VIOLATION SKIP
+WHERE u.imported = true
+SET u.name = trim(u.name), u.age = u.raw_age ON VIOLATION SKIP
+RETURN u.name
 ```
+
+A skipped row is left as it was: none of the items of the clause is written for it, whichever of them was refused, and it is not returned. A value another node already holds under a UNIQUE index when the statement writes it is not skipped: the statement fails as a whole, as without the modifier, and an explicit transaction it is part of ends. A value a concurrent transaction takes first is refused at the commit.
 
 ---
 

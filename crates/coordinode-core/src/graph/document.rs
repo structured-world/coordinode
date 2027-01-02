@@ -29,41 +29,35 @@
 /// assert_eq!(result, rmpv::Value::Integer(42.into()));
 /// ```
 pub fn extract_at_path(value: &rmpv::Value, path: &[&str]) -> rmpv::Value {
-    if path.is_empty() {
-        return value.clone();
-    }
+    value_at_path(value, path)
+        .cloned()
+        .unwrap_or(rmpv::Value::Nil)
+}
 
-    let segment = path[0];
-    let rest = &path[1..];
-
-    match value {
-        rmpv::Value::Map(entries) => {
-            // Find the key matching this segment
-            for (k, v) in entries {
-                let key_matches = match k {
-                    rmpv::Value::String(s) => s.as_str() == Some(segment),
-                    _ => false,
-                };
-                if key_matches {
-                    return extract_at_path(v, rest);
-                }
-            }
-            // Key not found → Nil
-            rmpv::Value::Nil
-        }
-        rmpv::Value::Array(items) => {
-            // Numeric segment → array index access
-            if let Ok(idx) = segment.parse::<usize>()
-                && let Some(elem) = items.get(idx)
-            {
-                return extract_at_path(elem, rest);
-            }
-            // Non-numeric segment on array or out-of-bounds → Nil
-            rmpv::Value::Nil
-        }
-        // Scalar or other types cannot be traversed further
-        _ => rmpv::Value::Nil,
-    }
+/// [`extract_at_path`] without the copy: the value where it lies in the
+/// document, `None` when an intermediate is missing or not traversable.
+///
+/// # Examples
+///
+/// ```
+/// use coordinode_core::graph::document::value_at_path;
+///
+/// let doc = rmpv::Value::Map(vec![(
+///     rmpv::Value::String("tags".into()),
+///     rmpv::Value::Array(vec![rmpv::Value::from(7)]),
+/// )]);
+/// assert_eq!(value_at_path(&doc, &["tags", "0"]), Some(&rmpv::Value::from(7)));
+/// assert_eq!(value_at_path(&doc, &["tags", "1"]), None);
+/// ```
+pub fn value_at_path<'d>(value: &'d rmpv::Value, path: &[&str]) -> Option<&'d rmpv::Value> {
+    path.iter().try_fold(value, |value, segment| match value {
+        rmpv::Value::Map(entries) => entries.iter().find_map(|(key, value)| match key {
+            rmpv::Value::String(key) if key.as_str() == Some(*segment) => Some(value),
+            _ => None,
+        }),
+        rmpv::Value::Array(items) => items.get(segment.parse::<usize>().ok()?),
+        _ => None,
+    })
 }
 
 /// Extract a value at the given path from raw MessagePack bytes.

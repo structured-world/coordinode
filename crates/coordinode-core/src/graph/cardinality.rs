@@ -10,19 +10,19 @@
 //! no properties is an instance, and three parallel edges to one neighbour
 //! are three instances and one neighbour.
 //!
-//! Every writer of an edge goes through [`PairInstances`], which keeps the
-//! identities of one ordered pair and reports what an effect changed: how
-//! many identities joined or left, and whether the pair became adjacent or
-//! stopped being. The same report drives the adjacency projection and every
-//! maintained count, so they cannot disagree.
+//! A commit goes over the identities of each ordered pair it writes and tells
+//! them to a [`PairChange`], which holds how many there were and how many it
+//! leaves. Every maintained count follows from those two numbers, so they
+//! cannot disagree.
 
 use alloc::collections::BTreeSet;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use serde::{Deserialize, Serialize};
 
-use crate::graph::edge::push_edge_type;
+use crate::graph::edge::{edge_type_key_len, push_edge_type};
 use crate::graph::node::NodeId;
 pub use crate::txn::invariant::{CardinalityBound, CardinalityMeasure, Direction};
 
@@ -110,182 +110,34 @@ impl IncidentCount {
     }
 }
 
-/// How an effect changed whether an ordered pair is adjacent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Membership {
-    /// The pair had no instance and now has one: the neighbour joins both
-    /// endpoints' scopes.
-    Joined,
-    /// The pair lost its last instance: the neighbour leaves both scopes.
-    Left,
-    /// The pair was adjacent before and is after, or was not and is not.
-    Unchanged,
+/// How many identities one ordered pair holds before an effect and after it.
+/// A pair is adjacent while it holds at least one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PairChange {
+    /// Identities held before.
+    pub before: u64,
+    /// Identities held after.
+    pub after: u64,
 }
 
-/// What one effect changed in an ordered pair.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PairTransition {
-    /// Identities that joined.
-    pub added: u64,
-    /// Identities that left.
-    pub removed: u64,
-    /// Whether the pair's adjacency changed.
-    pub membership: Membership,
-}
+impl PairChange {
+    /// Count one identity: whether the pair held it before the effect, and
+    /// whether it holds it after.
+    pub fn note(&mut self, before: bool, after: bool) {
+        self.before += u64::from(before);
+        self.after += u64::from(after);
+    }
 
-impl PairTransition {
-    const NONE: Self = Self {
-        added: 0,
-        removed: 0,
-        membership: Membership::Unchanged,
-    };
-
-    /// The change in `measure` this transition makes to the scope of either
+    /// The change in `measure` the effect makes to the scope of either
     /// endpoint: a pair is counted once on each side, by the same rule.
     pub fn delta(self, measure: CardinalityMeasure) -> i64 {
         match measure {
-            // Bounded by the instances of one pair, which a u64 count in
-            // memory holds.
-            CardinalityMeasure::EdgeInstances => self.added as i64 - self.removed as i64,
-            CardinalityMeasure::DistinctNeighbours => match self.membership {
-                Membership::Joined => 1,
-                Membership::Left => -1,
-                Membership::Unchanged => 0,
-            },
+            // Each identity is a stored key, so far fewer than an i64 counts.
+            CardinalityMeasure::EdgeInstances => self.after as i64 - self.before as i64,
+            CardinalityMeasure::DistinctNeighbours => {
+                i64::from(self.after > 0) - i64::from(self.before > 0)
+            }
         }
-    }
-}
-
-/// An instance written under a key the destination pair already holds: a
-/// redirect may not merge two identities into one.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("the destination pair already holds an instance with this identity")]
-pub struct IdentityCollision {
-    /// The identity both pairs hold.
-    pub key: InstanceKey,
-}
-
-/// The logical edge identities of one ordered pair, and the transitions
-/// every edge effect goes through.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PairInstances {
-    keys: BTreeSet<InstanceKey>,
-}
-
-impl PairInstances {
-    /// A pair holding `keys`.
-    pub fn from_keys(keys: impl IntoIterator<Item = InstanceKey>) -> Self {
-        Self {
-            keys: keys.into_iter().collect(),
-        }
-    }
-
-    /// The identities held.
-    pub fn keys(&self) -> impl Iterator<Item = &InstanceKey> {
-        self.keys.iter()
-    }
-
-    /// Whether the pair is adjacent: it holds at least one identity.
-    pub fn is_adjacent(&self) -> bool {
-        !self.keys.is_empty()
-    }
-
-    /// Whether the pair holds `key`.
-    pub fn contains(&self, key: &[u8]) -> bool {
-        self.keys.contains(key)
-    }
-
-    /// Write the instance `key`. Writing an identity the pair already holds
-    /// is the same instance updated or replayed, never a second one.
-    pub fn upsert(&mut self, key: InstanceKey) -> PairTransition {
-        let was_adjacent = self.is_adjacent();
-        if !self.keys.insert(key) {
-            return PairTransition::NONE;
-        }
-        PairTransition {
-            added: 1,
-            removed: 0,
-            membership: if was_adjacent {
-                Membership::Unchanged
-            } else {
-                Membership::Joined
-            },
-        }
-    }
-
-    /// Remove the instance `key`. Removing one the pair does not hold
-    /// changes nothing.
-    pub fn remove(&mut self, key: &[u8]) -> PairTransition {
-        if !self.keys.remove(key) {
-            return PairTransition::NONE;
-        }
-        PairTransition {
-            added: 0,
-            removed: 1,
-            membership: if self.is_adjacent() {
-                Membership::Unchanged
-            } else {
-                Membership::Left
-            },
-        }
-    }
-
-    /// Remove every instance.
-    pub fn clear(&mut self) -> PairTransition {
-        let removed = self.keys.len() as u64;
-        self.keys.clear();
-        PairTransition {
-            added: 0,
-            removed,
-            membership: if removed > 0 {
-                Membership::Left
-            } else {
-                Membership::Unchanged
-            },
-        }
-    }
-
-    /// What changes when this pair's instances become `after`'s: the
-    /// transition of an effect known only by the states it leaves, as a
-    /// commit sees the pair before and after its staged writes.
-    pub fn transition_to(&self, after: &PairInstances) -> PairTransition {
-        // Each set is held in memory, so its size fits a u64.
-        let added = after.keys.difference(&self.keys).count() as u64;
-        let removed = self.keys.difference(&after.keys).count() as u64;
-        PairTransition {
-            added,
-            removed,
-            membership: match (self.is_adjacent(), after.is_adjacent()) {
-                (false, true) => Membership::Joined,
-                (true, false) => Membership::Left,
-                _ => Membership::Unchanged,
-            },
-        }
-    }
-
-    /// Move the instance `key` from this pair to `to`, keeping its identity:
-    /// a redirect. The two transitions are the source's and the
-    /// destination's. Moving an identity the source does not hold changes
-    /// nothing.
-    ///
-    /// # Errors
-    ///
-    /// [`IdentityCollision`] when `to` already holds `key`; neither pair is
-    /// changed.
-    pub fn move_to(
-        &mut self,
-        to: &mut PairInstances,
-        key: &[u8],
-    ) -> Result<(PairTransition, PairTransition), IdentityCollision> {
-        if !self.contains(key) {
-            return Ok((PairTransition::NONE, PairTransition::NONE));
-        }
-        if to.contains(key) {
-            return Err(IdentityCollision { key: key.to_vec() });
-        }
-        let left = self.remove(key);
-        let joined = to.upsert(key.to_vec());
-        Ok((left, joined))
     }
 }
 
@@ -313,22 +165,42 @@ impl CardinalityDescriptor {
     /// `card:<type>:<direction><measure><generation BE>`, the type as every
     /// key holds it.
     pub fn counter_prefix(&self) -> Vec<u8> {
-        let mut key =
-            Vec::with_capacity(CARDINALITY_COUNTER_PREFIX.len() + self.edge_type.len() + 11);
-        key.extend_from_slice(CARDINALITY_COUNTER_PREFIX);
-        push_edge_type(&mut key, &self.edge_type);
-        key.push(b':');
-        key.push(direction_byte(self.direction));
-        key.push(measure_byte(self.measure));
-        key.extend_from_slice(&self.schema_generation.to_be_bytes());
-        key
+        self.scoped(CARDINALITY_COUNTER_PREFIX, None)
     }
 
     /// The key of the count kept for the scope of `node`.
     pub fn counter_key(&self, node: NodeId) -> Vec<u8> {
-        let mut key = self.counter_prefix();
+        self.scoped(CARDINALITY_COUNTER_PREFIX, Some(node))
+    }
+
+    /// Write [`Self::counter_key`] of `node` over what `key` holds.
+    pub fn write_counter_key(&self, node: NodeId, key: &mut Vec<u8>) {
+        key.clear();
+        self.push_scoped(CARDINALITY_COUNTER_PREFIX, key);
         key.extend_from_slice(&node.as_raw().to_be_bytes());
+    }
+
+    /// The key under `family` naming this descriptor, and `node` last when
+    /// one is given, in an allocation of its own length.
+    fn scoped(&self, family: &[u8], node: Option<NodeId>) -> Vec<u8> {
+        const IDENTITY: usize = 1 + 1 + 1 + size_of::<u64>();
+        let tail = if node.is_some() { size_of::<u64>() } else { 0 };
+        let len = family.len() + edge_type_key_len(&self.edge_type) + IDENTITY + tail;
+        let mut key = Vec::with_capacity(len);
+        self.push_scoped(family, &mut key);
+        if let Some(node) = node {
+            key.extend_from_slice(&node.as_raw().to_be_bytes());
+        }
         key
+    }
+
+    fn push_scoped(&self, family: &[u8], key: &mut Vec<u8>) {
+        key.extend_from_slice(family);
+        push_edge_type(key, &self.edge_type);
+        key.push(b':');
+        key.push(direction_byte(self.direction));
+        key.push(measure_byte(self.measure));
+        key.extend_from_slice(&self.schema_generation.to_be_bytes());
     }
 
     /// The node a key under [`Self::counter_prefix`] counts for.
@@ -343,15 +215,7 @@ impl CardinalityDescriptor {
     /// <measure><generation BE>`. Without it a count is not evidence, and a
     /// missing count is not zero.
     pub fn coverage_key(&self) -> Vec<u8> {
-        let mut key =
-            Vec::with_capacity(CARDINALITY_COVERAGE_PREFIX.len() + self.edge_type.len() + 11);
-        key.extend_from_slice(CARDINALITY_COVERAGE_PREFIX);
-        push_edge_type(&mut key, &self.edge_type);
-        key.push(b':');
-        key.push(direction_byte(self.direction));
-        key.push(measure_byte(self.measure));
-        key.extend_from_slice(&self.schema_generation.to_be_bytes());
-        key
+        self.scoped(CARDINALITY_COVERAGE_PREFIX, None)
     }
 
     /// The neighbour an instance of pair `(source, target)` reaches in the
@@ -412,6 +276,28 @@ impl CardinalityProfile {
     /// Serialize to MessagePack.
     pub fn to_msgpack(&self) -> Result<Vec<u8>, rmp_serde::encode::Error> {
         rmp_serde::to_vec(self)
+    }
+
+    /// The most bytes [`Self::from_msgpack`] allocates for `data`, told from
+    /// its head: a place for each constraint, and their names, which are no
+    /// longer than `data` is.
+    ///
+    /// # Errors
+    ///
+    /// `data` does not begin as a profile does, or tells of more constraints
+    /// than it has bytes for.
+    pub fn decode_bound(data: &[u8]) -> Result<usize, rmp_serde::decode::Error> {
+        let syntax = |e: &dyn core::fmt::Display| {
+            rmp_serde::decode::Error::Syntax(format!("cardinality profile: {e}"))
+        };
+        let mut rest = data;
+        rmp::decode::read_array_len(&mut rest).map_err(|e| syntax(&e))?;
+        rmp::decode::read_bool(&mut rest).map_err(|e| syntax(&e))?;
+        let count = rmp::decode::read_array_len(&mut rest).map_err(|e| syntax(&e))? as usize;
+        if count > rest.len() {
+            return Err(syntax(&"more constraints declared than there are bytes"));
+        }
+        Ok(count * size_of::<CardinalityDescriptor>() + rest.len())
     }
 
     /// Deserialize from MessagePack.

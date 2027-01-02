@@ -288,6 +288,13 @@ fn every_way_of_binding_a_node_brings_its_revision() {
              RETURN v AS version",
             first,
         ),
+        // A column of the statement's own, whatever it is called, takes
+        // nothing from the revision nor gives it anything.
+        (
+            "MATCH (n:Item {rank: 1}) WITH n, n AS `version:n`, n.rank AS version \
+             RETURN recordVersion(n) AS version",
+            second,
+        ),
         // The name a call would give stays the outer node's where the call
         // finds nothing, and goes to the node it finds otherwise.
         (
@@ -304,6 +311,112 @@ fn every_way_of_binding_a_node_brings_its_revision() {
         let rows = run(&mut db, query);
         assert_eq!(rows.len(), 1, "{query}: {rows:?}");
         assert_eq!(revision(&rows[0], "version"), revisions[&node], "{query}");
+    }
+}
+
+/// Whichever way a transaction finds a node it has changed itself, the node
+/// has no revision before the commit: neither where the whole record was
+/// written nor where a change below one property waits beside the stored
+/// record. A node it left alone keeps its own.
+#[test]
+fn a_node_changed_by_its_own_transaction_has_no_revision() {
+    let (mut db, _dir) = open_db();
+    let mut revisions = Revisions::new();
+    run(&mut db, "CREATE UNIQUE INDEX item_rank ON :Item(rank)");
+    run(&mut db, "CREATE INDEX item_kind ON :Item(kind)");
+    run(
+        &mut db,
+        "CREATE NODE TYPE Changed IMPLIES (Item) \
+         WITH (rank: INT, kind: STRING, state: STRING, doc: DOCUMENT)",
+    );
+    let changed = write(
+        &mut db,
+        "CREATE (n:Changed {rank: 0, kind: 'x', doc: {at: 0}}) RETURN id(n) AS id",
+        &mut revisions,
+    );
+    let left = write(
+        &mut db,
+        "CREATE (n:Item {rank: 1, kind: 'y'}) RETURN id(n) AS id",
+        &mut revisions,
+    );
+    run(
+        &mut db,
+        "MATCH (a:Item {rank: 1}) MATCH (b:Item {rank: 0}) CREATE (a)-[:NEXT]->(b)",
+    );
+
+    let by_id = format!("MATCH (n:Item) WHERE id(n) = {changed}");
+    for change in ["SET n.state = 'new'", "SET n.doc.at = 1"] {
+        for found_by in [
+            by_id.as_str(),
+            "MATCH (n:Item {rank: 0})",
+            "MATCH (n:Item {kind: 'x'})",
+            "MATCH (n:Changed)",
+            "MATCH (n) WHERE n.rank = 0",
+            "MATCH (:Item {rank: 1})-[:NEXT]->(n:Item)",
+            "MATCH (:Item {rank: 1})-[:NEXT*1..3]->(n:Item)",
+        ] {
+            let tx = db.begin_transaction().expect("begin");
+            let statement = format!("MATCH (n:Item {{rank: 0}}) {change}");
+            db.execute_in_transaction(tx, &statement, None)
+                .unwrap_or_else(|e| panic!("{statement}: {e}"));
+            let other = "MATCH (n:Item {rank: 1}) RETURN recordVersion(n) AS version";
+            let rows = db
+                .execute_in_transaction(tx, other, None)
+                .unwrap_or_else(|e| panic!("{other}: {e}"));
+            assert_eq!(revision(&rows[0], "version"), revisions[&left], "{change}");
+
+            let asking = format!("{found_by} RETURN recordVersion(n) AS version");
+            let refused = db.execute_in_transaction(tx, &asking, None);
+            assert!(
+                matches!(refused, Err(DatabaseError::RevisionUnavailable { .. })),
+                "{change}, {asking}: {refused:?}"
+            );
+            // The refusal ended the transaction and its change with it.
+
+            let rows = run(&mut db, &asking);
+            assert_eq!(rows.len(), 1, "{asking}: {rows:?}");
+            assert_eq!(revision(&rows[0], "version"), revisions[&changed]);
+        }
+    }
+}
+
+/// Each run of a loop's body sees the row the loop was given: the properties
+/// of a node a run before it changed and the node's revision are both of the
+/// state the query read, never one of that and the other of a later one.
+/// After the loop the node has no revision before the commit.
+#[test]
+fn a_loop_pairs_a_revision_with_the_properties_read_with_it() {
+    const LOOK: &str = "MATCH (n:Item) \
+                        RETURN n.at AS at, n.was AS was, n.seen AS seen, \
+                        recordVersion(n) AS version";
+    let (mut db, _dir) = open_db();
+    run(&mut db, "CREATE (:Item {at: 0})");
+    for changing in [
+        "MATCH (n:Item) \
+         FOREACH (i IN [7, 9] | SET n.seen = recordVersion(n), n.was = n.at, n.at = i)",
+        "MATCH (n:Item) FOREACH (i IN [7, 9] | \
+         FOREACH (j IN [i] | SET n.seen = recordVersion(n), n.was = n.at, n.at = j))",
+        "MATCH (n:Item) UNWIND [7, 9] AS i \
+         FOREACH (v IN [recordVersion(n)] | SET n.seen = v, n.was = n.at, n.at = i)",
+    ] {
+        run(&mut db, "MATCH (n:Item) SET n.at = 1");
+        let read = run(&mut db, LOOK);
+        assert_eq!(int(&read[0], "at"), 1, "{changing}");
+
+        let asking = format!("{changing} WITH n RETURN recordVersion(n) AS version");
+        let refused = db.execute_cypher(&asking);
+        assert!(
+            matches!(refused, Err(DatabaseError::RevisionUnavailable { .. })),
+            "{asking}: {refused:?}"
+        );
+        assert_eq!(run(&mut db, LOOK), read, "a refused statement left a write");
+
+        run(&mut db, changing);
+        let left = run(&mut db, LOOK);
+        let seen = revision(&left[0], "seen");
+        assert_eq!(seen, revision(&read[0], "version"), "{changing}");
+        let numbers = (int(&left[0], "was"), int(&left[0], "at"));
+        assert_eq!(numbers, (1, 9), "{changing}");
     }
 }
 

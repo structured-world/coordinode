@@ -2,20 +2,6 @@ use super::*;
 // Every call here names the namespace it works in, as every client does.
 use crate::services::namespace::NamedRequest as Request;
 
-// prepare_query: pass-through regardless of fuzzy flag.
-// Fuzzy expansion is handled at the QueryParser level via set_field_fuzzy
-// in search_with_highlights_fuzzy — NOT by appending ~1 to terms.
-// (tantivy's `term~N` syntax is PHRASE SLOP, not term fuzzy)
-#[test]
-fn prepare_query_passthrough() {
-    assert_eq!(prepare_query("rust graph", false), "rust graph");
-    assert_eq!(prepare_query("rust graph", true), "rust graph");
-    assert_eq!(prepare_query("rust AND graph", true), "rust AND graph");
-    assert_eq!(prepare_query("data*", true), "data*");
-    assert_eq!(prepare_query("", true), "");
-    assert_eq!(prepare_query("", false), "");
-}
-
 // limit capping
 #[test]
 fn limit_cap() {
@@ -485,6 +471,118 @@ async fn text_search_fuzzy_matches_typo() {
     );
 }
 
+/// text_search: `fuzzy` widens the words beside a prefix as it does alone,
+/// and nothing widens them without it.
+#[tokio::test]
+async fn text_search_is_fuzzy_beside_a_prefix() {
+    let (svc, _dir) = test_service_with_text_index("Note", "text");
+    svc.database()
+        .write()
+        .execute_cypher("CREATE (n:Note {text: 'database graph'})")
+        .expect("create note");
+    for (query, fuzzy, found) in [
+        ("data* AND grapj", true, 1),
+        ("data* AND grapj", false, 0),
+        ("grapj", true, 1),
+        ("zeta* AND grapj", true, 0),
+        ("zeta* OR grapj", true, 1),
+        ("zeta* OR grapj", false, 0),
+        ("data* AND NOT grapj", true, 0),
+        ("data* AND NOT grapj", false, 1),
+        ("\"grapj\"", true, 0),
+        ("\"graph\"", true, 1),
+    ] {
+        let result = svc
+            .text_search(Request::new(crate::proto::query::TextSearchRequest {
+                label: "Note".to_string(),
+                query: query.to_string(),
+                limit: 10,
+                fuzzy,
+                language: String::new(),
+            }))
+            .await
+            .expect("search");
+        let results = result.into_inner().results;
+        assert_eq!(results.len(), found, "{query}, fuzzy {fuzzy}");
+    }
+}
+
+/// text_search: the operators around a prefix and a quoted word choose the
+/// very documents they name. Bug prevented: `a* AND NOT b` found none, or
+/// those holding both.
+#[tokio::test]
+async fn text_search_keeps_the_operators_around_a_prefix() {
+    let (svc, _dir) = test_service_with_text_index("Note", "text");
+    let texts = ["database graph", "database lone", "graph"];
+    let mut ids = Vec::new();
+    for text in texts {
+        let rows = svc
+            .database()
+            .write()
+            .execute_cypher(&format!(
+                "CREATE (n:Note {{text: '{text}'}}) RETURN id(n) AS id"
+            ))
+            .expect("create note");
+        match rows[0].get("id") {
+            Some(coordinode_core::graph::types::Value::Int(id)) => ids.push(*id as u64),
+            other => panic!("the id of a created node is {other:?}"),
+        }
+    }
+    for (query, fuzzy, expected) in [
+        ("data* AND NOT grapj", true, &["database lone"][..]),
+        ("data* AND NOT graph", false, &["database lone"]),
+        (
+            "data* AND NOT grapj",
+            false,
+            &["database graph", "database lone"],
+        ),
+        ("data* OR grapj", true, &texts),
+        (
+            "data* OR grapj",
+            false,
+            &["database graph", "database lone"],
+        ),
+        ("graph AND NOT data*", true, &["graph"]),
+        (
+            "grapj AND NOT \"databasj\"",
+            true,
+            &["database graph", "graph"],
+        ),
+        ("grapj AND NOT databasj", true, &["graph"]),
+        ("\"grapj\"", true, &[]),
+        // Alone, it leaves every other document.
+        ("NOT data*", true, &["graph"]),
+        ("NOT data*", false, &["graph"]),
+        ("NOT gra*", true, &["database lone"]),
+        ("NOT gra*", false, &["database lone"]),
+        ("NOT grapj", true, &["database lone"]),
+        ("NOT grapj", false, &texts),
+        ("data* OR NOT gra*", true, &["database lone"]),
+        ("data* OR NOT gra*", false, &["database lone"]),
+    ] {
+        let result = svc
+            .text_search(Request::new(crate::proto::query::TextSearchRequest {
+                label: "Note".to_string(),
+                query: query.to_string(),
+                limit: 10,
+                fuzzy,
+                language: String::new(),
+            }))
+            .await
+            .unwrap_or_else(|refused| panic!("{query}, fuzzy {fuzzy}: {refused}"));
+        let results = result.into_inner().results;
+        let mut found: Vec<&str> = results
+            .iter()
+            .map(|hit| {
+                let at = ids.iter().position(|id| *id == hit.node_id);
+                texts[at.expect("a node of this test")]
+            })
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, expected, "{query}, fuzzy {fuzzy}");
+    }
+}
+
 /// text_search: Ukrainian index with Ukrainian text — Path A stemming e2e.
 ///
 /// Creates a TextIndex with `default_language = "ukrainian"` and inserts Ukrainian
@@ -548,6 +646,11 @@ async fn text_search_ukrainian_index_path_a() {
         body.results[0].score > 0.0,
         "BM25 score must be positive: {}",
         body.results[0].score
+    );
+    // The word of the text is marked, not the stem the index holds of it.
+    assert_eq!(
+        body.results[0].snippet,
+        "<b>книга</b> про програмування мовою Rust"
     );
 }
 
@@ -627,5 +730,159 @@ async fn text_search_multi_property_merge() {
     );
     for r in &body.results {
         assert!(r.score > 0.0, "BM25 score must be positive: {}", r.score);
+    }
+}
+
+/// text_search: a snippet marks the words the query found the node by. Bug
+/// prevented: beside a quoted word, a fuzzy search marked a word near it, which
+/// it does not find, and never the word a prefix found.
+#[tokio::test]
+async fn text_search_marks_what_a_prefix_found() {
+    let (svc, _dir) = test_service_with_text_index("Note", "text");
+    svc.database()
+        .write()
+        .execute_cypher("CREATE (:Note {text: 'database graph'})")
+        .expect("create a node");
+    for (query, fuzzy, expected) in [
+        ("data* OR \"grapj\"", true, "<b>database</b> graph"),
+        ("data* OR \"grapj\"", false, "<b>database</b> graph"),
+        ("data*", true, "<b>database</b> graph"),
+        ("data*", false, "<b>database</b> graph"),
+        ("data* OR grapj", true, "<b>database</b> <b>graph</b>"),
+        ("grapj", true, "database <b>graph</b>"),
+    ] {
+        let found = svc
+            .text_search(Request::new(crate::proto::query::TextSearchRequest {
+                label: "Note".to_string(),
+                query: query.to_string(),
+                limit: 10,
+                fuzzy,
+                language: String::new(),
+            }))
+            .await
+            .expect("search");
+        let results = found.into_inner().results;
+        assert_eq!(results.len(), 1, "{query}, fuzzy {fuzzy}");
+        assert_eq!(results[0].snippet, expected, "{query}, fuzzy {fuzzy}");
+    }
+}
+
+/// text_search: a label with two text indexes is searched where there is room
+/// to search one, since each is searched after the other. The indexes hold
+/// every node first: a search indexes for itself, in memory of its own, what
+/// they do not hold yet. Bug prevented: what reading and running the query
+/// took for one property was held until the last property was searched.
+#[tokio::test]
+async fn text_search_of_two_properties_takes_the_room_of_one() {
+    use coordinode_core::graph::types::Value;
+    use coordinode_query::index::TextIndexConfig;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut database = Database::open(dir.path()).expect("open database");
+    for (name, label, property) in [
+        ("one_title", "One", "title"),
+        ("two_title", "Two", "title"),
+        ("two_body", "Two", "body"),
+    ] {
+        database
+            .create_text_index(name, label, property, TextIndexConfig::default())
+            .expect("create a text index");
+    }
+    // Each found in one property alone, so what either search finds shows.
+    for (label, title, body) in [
+        ("One", "graph", "other"),
+        ("Two", "graph", "other"),
+        ("Two", "other", "graph"),
+    ] {
+        database
+            .execute_cypher(&format!(
+                "CREATE (:{label} {{title: '{title}', body: '{body}'}})"
+            ))
+            .expect("create a node");
+    }
+    let mut both: Vec<u64> = ["title", "body"]
+        .into_iter()
+        .map(|property| {
+            let query = format!("MATCH (n:Two {{{property}: 'graph'}}) RETURN n");
+            let rows = database.execute_cypher(&query).expect("a node");
+            match rows[0].get("n") {
+                Some(Value::Int(id)) => *id as u64,
+                other => panic!("no node id: {other:?}"),
+            }
+        })
+        .collect();
+    both.sort_unstable();
+    let coverage = database.text_index_registry().coverage().expect("a worker");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !coverage.delta(1).is_empty() {
+        assert!(std::time::Instant::now() < deadline, "never indexed");
+        tokio::task::yield_now().await;
+    }
+    let svc = TextServiceImpl::new(Arc::new(RwLock::new(database)));
+    let search = async |label: &str, query: &str, fuzzy: bool, limit: u64| {
+        svc.database()
+            .write()
+            .set_query_memory_limit(limit)
+            .expect("a limit");
+        svc.text_search(Request::new(crate::proto::query::TextSearchRequest {
+            label: label.to_string(),
+            query: query.to_string(),
+            limit: 10,
+            fuzzy,
+            language: String::new(),
+        }))
+        .await
+        .map(|found| {
+            let results = found.into_inner().results;
+            let mut ids: Vec<u64> = results.iter().map(|hit| hit.node_id).collect();
+            ids.sort_unstable();
+            ids
+        })
+    };
+    let nothing = Vec::<u64>::new();
+    // Words no document holds.
+    let long = (0..2_000)
+        .map(|n| format!("zzzz{n:04}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // The least room one index is searched in for `query`, to an eighth.
+    let room_of_one = async |query: &str, fuzzy: bool| {
+        let (mut short, mut enough) = (0, 256 << 20);
+        while enough - short > enough / 8 {
+            let limit = short + (enough - short) / 2;
+            match search("One", query, fuzzy, limit).await {
+                Ok(found) => {
+                    assert_eq!(found, nothing);
+                    enough = limit;
+                }
+                Err(refused) => {
+                    assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{refused}");
+                    short = limit;
+                }
+            }
+        }
+        enough
+    };
+    for fuzzy in [false, true] {
+        let one_word = room_of_one("zzzz", fuzzy).await;
+        let enough = room_of_one(&long, fuzzy).await;
+        // What a search takes whatever it asks for is a small part of what
+        // the long query takes, so two of those at once would take almost
+        // twice as much.
+        assert!(
+            one_word < enough / 4,
+            "{one_word} of {enough}, fuzzy {fuzzy}"
+        );
+        let found = search("Two", "zzzz", fuzzy, one_word + one_word / 4).await;
+        assert_eq!(found.expect("room for a word"), nothing, "fuzzy {fuzzy}");
+        let found = search("Two", &long, fuzzy, enough + enough / 4).await;
+        assert_eq!(
+            found.expect("room for one at a time"),
+            nothing,
+            "fuzzy {fuzzy}"
+        );
+        // What is found in the first is still there after the second.
+        let found = search("Two", &format!("graph {long}"), fuzzy, enough * 3 / 2).await;
+        assert_eq!(found.expect("room for matches"), both, "fuzzy {fuzzy}");
     }
 }

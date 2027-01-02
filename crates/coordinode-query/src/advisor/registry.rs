@@ -34,6 +34,26 @@ pub struct QueryStats {
     pub sources: Vec<SourceLocationSnapshot>,
 }
 
+#[cfg(test)]
+impl QueryStats {
+    /// The memory it holds, itself included.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        let plan = self.last_plan.as_ref().map_or(0, String::capacity);
+        let sources: usize = self
+            .sources
+            .iter()
+            .map(|s| {
+                s.file.capacity() + s.function.capacity() + s.app.capacity() + s.version.capacity()
+            })
+            .sum();
+        (size_of::<Self>()
+            + self.canonical_query.capacity()
+            + plan
+            + self.sources.capacity() * size_of::<SourceLocationSnapshot>()
+            + sources) as u64
+    }
+}
+
 /// A single entry in the fingerprint registry.
 /// All fields are atomic or behind per-entry locks for thread safety.
 struct RegistryEntry {
@@ -103,6 +123,47 @@ impl RegistryEntry {
             sources: self.source_tracker.snapshot(),
         }
     }
+
+    /// What the snapshot [`Self::snapshot`] would take now holds, itself
+    /// included.
+    fn snapshot_bytes(&self) -> u64 {
+        let plan = self.last_plan.as_ref().map_or(0, |(_, text)| text.len());
+        (size_of::<QueryStats>() + self.canonical_query.len() + plan) as u64
+            + self.source_tracker.snapshot_bytes()
+    }
+}
+
+/// What [`QueryRegistry::top`] orders fingerprints by, highest first.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Ranking {
+    /// Times executed.
+    Count,
+    /// The p99 latency, of those with at least this one.
+    Latency { min_p99_us: u64 },
+    /// Times executed × p99 latency.
+    Impact,
+}
+
+impl Ranking {
+    /// The rank of `entry`, `None` when it is not ranked.
+    fn of(self, entry: &RegistryEntry) -> Option<u128> {
+        let count = || u128::from(entry.histogram.count());
+        let p99 = || entry.histogram.percentile(0.99);
+        match self {
+            Self::Count => Some(count()),
+            Self::Latency { min_p99_us } => {
+                Some(p99()).filter(|&p99| p99 >= min_p99_us).map(u128::from)
+            }
+            // Two 64-bit factors: the product fits.
+            Self::Impact => Some(count() * u128::from(p99())),
+        }
+    }
+}
+
+/// The answer of a selection nobody pays for.
+fn unpaid(top: Result<(Vec<QueryStats>, ()), core::convert::Infallible>) -> Vec<QueryStats> {
+    let Ok((stats, ())) = top;
+    stats
 }
 
 /// Thread-safe query fingerprint registry.
@@ -253,38 +314,57 @@ impl QueryRegistry {
 
     /// Get top N fingerprints by execution count.
     pub fn top_by_count(&self, n: usize) -> Vec<QueryStats> {
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut stats: Vec<QueryStats> = inner.entries.values().map(|e| e.snapshot()).collect();
-        stats.sort_by_key(|s| std::cmp::Reverse(s.count));
-        stats.truncate(n);
-        stats
+        unpaid(self.top(n, Ranking::Count, |_| true, |_| Ok(())))
     }
 
     /// Get top N fingerprints by p99 latency, filtered by minimum time.
     pub fn top_by_latency(&self, n: usize, min_p99_us: u64) -> Vec<QueryStats> {
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut stats: Vec<QueryStats> = inner
-            .entries
-            .values()
-            .map(|e| e.snapshot())
-            .filter(|s| s.p99_time_us >= min_p99_us)
-            .collect();
-        stats.sort_by_key(|s| std::cmp::Reverse(s.p99_time_us));
-        stats.truncate(n);
-        stats
+        unpaid(self.top(n, Ranking::Latency { min_p99_us }, |_| true, |_| Ok(())))
     }
 
     /// Get top N fingerprints by impact score (count × p99).
     pub fn top_by_impact(&self, n: usize) -> Vec<QueryStats> {
+        unpaid(self.top(n, Ranking::Impact, |_| true, |_| Ok(())))
+    }
+
+    /// The first `n` fingerprints `wanted` accepts, by `ranking`; equal ones
+    /// in the order the registry holds them. Only those are copied, ranked by
+    /// reference before. `pay` pays for the bytes it is given before they are
+    /// allocated: for the ranked list, freed on return, and for exactly what
+    /// the statistics returned hold, whose payment is returned with them.
+    ///
+    /// # Errors
+    ///
+    /// What `pay` refuses with; nothing it refused was allocated.
+    pub(crate) fn top<P, E>(
+        &self,
+        n: usize,
+        ranking: Ranking,
+        wanted: impl Fn(u64) -> bool,
+        pay: impl Fn(u64) -> Result<P, E>,
+    ) -> Result<(Vec<QueryStats>, P), E> {
+        type Ranked<'e> = (std::cmp::Reverse<u128>, usize, &'e RegistryEntry);
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut stats: Vec<QueryStats> = inner.entries.values().map(|e| e.snapshot()).collect();
-        stats.sort_by(|a, b| {
-            let impact_a = a.count.saturating_mul(a.p99_time_us);
-            let impact_b = b.count.saturating_mul(b.p99_time_us);
-            impact_b.cmp(&impact_a)
-        });
-        stats.truncate(n);
-        stats
+        let _ranked_paid = pay((inner.entries.len() * size_of::<Ranked<'_>>()) as u64)?;
+        let mut ranked: Vec<Ranked<'_>> = Vec::with_capacity(inner.entries.len());
+        for entry in inner.entries.values() {
+            if let Some(rank) = ranking.of(entry)
+                && wanted(entry.fingerprint)
+            {
+                ranked.push((std::cmp::Reverse(rank), ranked.len(), entry));
+            }
+        }
+        // The place among the entries breaks ties, so the sort needs no
+        // memory of its own to keep their order.
+        ranked.sort_unstable_by_key(|&(rank, at, _)| (rank, at));
+        ranked.truncate(n);
+        let paid = pay(ranked
+            .iter()
+            .map(|(_, _, entry)| entry.snapshot_bytes())
+            .sum())?;
+        let mut stats = Vec::with_capacity(ranked.len());
+        stats.extend(ranked.iter().map(|(_, _, entry)| entry.snapshot()));
+        Ok((stats, paid))
     }
 
     /// Number of tracked fingerprints.

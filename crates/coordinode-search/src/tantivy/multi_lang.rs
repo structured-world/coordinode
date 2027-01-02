@@ -21,7 +21,7 @@ use coordinode_core::budget::{Meter, QueryCharge, Unmetered};
 use tantivy::tokenizer::PreTokenizedString;
 
 use super::corpus::Corpus;
-use super::pending::{Highlight, Matches, PendingDocuments, ReadDocuments};
+use super::pending::{Highlight, Matches, PendingDocuments, ReadDocuments, results_bytes};
 use super::tokenize;
 use super::view::{self, IndexView};
 use super::{Aside, HighlightedResult, Scope, TextIndex, TextSearchError, TextSearchResult};
@@ -691,7 +691,26 @@ impl TextIndexView {
     /// # Errors
     ///
     /// A malformed query, a failed read, or the stop `meter` returned.
+    ///
+    /// Once it returns, `meter` holds the charge of the results alone.
     pub fn find<M: Meter>(
+        &self,
+        request: TextRequest<'_>,
+        matches: Matches,
+        pending: &PendingDocuments,
+        exclude: Option<Scope>,
+        meter: &mut M,
+    ) -> Result<Vec<HighlightedResult>, TextSearchError>
+    where
+        TextSearchError: From<M::Stop>,
+    {
+        let before = meter.held();
+        let found = self.search(request, matches, pending, exclude, meter)?;
+        meter.settle(before, results_bytes(&found))?;
+        Ok(found)
+    }
+
+    fn search<M: Meter>(
         &self,
         request: TextRequest<'_>,
         matches: Matches,
@@ -715,7 +734,7 @@ impl TextIndexView {
                 } else {
                     Highlight::Off
                 };
-                match view::language_query(body, query, language)? {
+                match view::language_query(body, query, language, meter)? {
                     Some(query) => self
                         .index
                         .collect(&*query, matches, pending, exclude, highlight, meter),
@@ -723,15 +742,13 @@ impl TextIndexView {
                 }
             }
             TextRequest::Fuzzy { query, snippets } => {
-                // A fuzzy query's terms are the typed words, so the snippet
-                // highlights the words it matched instead.
                 let highlight = if snippets {
-                    Highlight::NearWords(query)
+                    Highlight::Query
                 } else {
                     Highlight::Off
                 };
                 let query =
-                    view::parse_query(self.index.searcher.index(), body, query, None, true)?;
+                    view::parse_query(self.index.searcher.index(), body, query, None, true, meter)?;
                 self.index
                     .collect(&*query, matches, pending, exclude, highlight, meter)
             }

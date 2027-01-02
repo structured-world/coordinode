@@ -17,6 +17,7 @@ use coordinode_storage::engine::transaction::Transaction;
 use super::read_memory::ReadMemory;
 use super::{
     FindError, NodeGrouper, NodeRows, StateText, TextHandle, TextIndexRegistry, TextSource,
+    Versions,
 };
 use crate::index::coverage::{IndexDelta, ViewWatch};
 use crate::index::membership::LabelCarriers;
@@ -288,12 +289,13 @@ fn for_each_node_of(
         // before it hands over the first row.
         memory.settle();
         let budget = Some(meter.budget());
-        LocalNodeStore::for_each_stored_of(txn, shard_id, batch, budget, |slot, stored| {
+        LocalNodeStore::for_each_stored_of(txn, shard_id, batch, budget, |slot, key, stored| {
             let Some(stored) = stored else {
                 without.push(batch[slot]);
                 return Ok(());
             };
-            let record = memory.decode(stored, None)?;
+            let mut record = memory.decode(stored, None)?;
+            memory.apply_own_deltas(txn, key, &mut record)?;
             visit(memory, batch[slot], NodeRows::Plain(Some(record)))
         })?;
         for id in without.drain(..) {
@@ -339,7 +341,16 @@ fn for_each_node(
     let work = |units| meter.add(units);
     LocalNodeStore::prefix_for_each_record(txn, &prefix, work, |key, stored, ()| {
         memory.row((key.len() + stored.len()) as u64)?;
-        grouper.push(memory, (key, stored), ReadMemory::decode, &mut visit)
+        let decode = |memory: &mut ReadMemory, stored: &[u8], versions: Option<&mut Versions>| {
+            let own = versions.is_none();
+            let mut record = memory.decode(stored, versions)?;
+            // A version of a temporal node is only ever written whole.
+            if own {
+                memory.apply_own_deltas(txn, key, &mut record)?;
+            }
+            Ok(record)
+        };
+        grouper.push(memory, (key, stored), decode, &mut visit)
     })?;
     memory.row(0)?;
     grouper.flush(memory, &mut visit)
@@ -648,7 +659,8 @@ impl TextIndexRegistry {
 
         let mut indexes = Vec::with_capacity(installed.len());
         let mut parts: Vec<Part<'_>> = Vec::with_capacity(installed.len());
-        let mut outside: Vec<u64> = Vec::new();
+        // The nodes read in place of the indexes that answer for the others.
+        let mut superseded: Vec<NodeId> = Vec::new();
         let mut locked = Vec::with_capacity(installed.len());
         for (target, handle) in &installed {
             #[cfg(any(test, feature = "test-hooks"))]
@@ -684,7 +696,12 @@ impl TextIndexRegistry {
             };
             if !every {
                 for at in instants {
-                    outside.extend(held.validities.outside(*at));
+                    for node in held.validities.outside(*at) {
+                        memory
+                            .room_for(&mut superseded, 1)
+                            .map_err(FindError::Budget)?;
+                        superseded.push(NodeId::from_raw(node));
+                    }
                 }
             }
             locked.push(held);
@@ -704,36 +721,39 @@ impl TextIndexRegistry {
         let mut watch = coverage
             .as_ref()
             .map(|coverage| coverage.watch(shard_id, txn.snapshot().unwrap_or(u64::MAX)));
-        let delta = if parts.iter().all(|part| part.every) {
-            IndexDelta::Nodes(Default::default())
-        } else {
+        let mut known = true;
+        if !parts.iter().all(|part| part.every) {
             // What is not folded yet first, then what `also` finds in the
             // store: an entry leaves the one only once it is in the other.
-            match &coverage {
+            let unfolded = match &coverage {
                 Some(coverage) => coverage.delta(shard_id),
                 None => IndexDelta::Nodes(Default::default()),
+            };
+            for delta in [unfolded, also()?] {
+                match delta {
+                    IndexDelta::Nodes(nodes) => {
+                        memory
+                            .room_for(&mut superseded, nodes.len())
+                            .map_err(FindError::Budget)?;
+                        superseded.extend(nodes);
+                    }
+                    IndexDelta::Unknown => known = false,
+                }
             }
-            .union(also()?)
-            .with_nodes(outside.into_iter().map(NodeId::from_raw))
-        };
+        }
         drop(locked);
         #[cfg(any(test, feature = "test-hooks"))]
         for part in &parts {
             super::run_hook(&super::BEFORE_READ, part.target.property);
         }
 
-        // The nodes read in place of the indexes that answer for the others.
-        let mut superseded: Vec<NodeId> = Vec::new();
-        match delta {
-            IndexDelta::Nodes(nodes) => {
-                memory
-                    .room_for(&mut superseded, nodes.len())
-                    .map_err(FindError::Budget)?;
-                superseded.extend(nodes);
-                superseded.sort_unstable();
-            }
+        if known {
+            superseded.sort_unstable();
+            superseded.dedup();
+        } else {
             // Which nodes the indexes do not answer for is not known.
-            IndexDelta::Unknown => parts.iter_mut().for_each(|part| part.every = true),
+            superseded.clear();
+            parts.iter_mut().for_each(|part| part.every = true);
         }
         let walked = parts.iter().any(|part| part.every);
         read_texts(

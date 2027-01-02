@@ -737,3 +737,9 @@ impl StorageError {
 
 /// Result type alias for storage operations.
 pub type StorageResult<T> = Result<T, StorageError>;
+
+impl From<coordinode_core::index::derive::FanOut> for StorageError {
+    fn from(e: coordinode_core::index::derive::FanOut) -> Self {
+        Self::IndexEntry(e.into())
+    }
+}

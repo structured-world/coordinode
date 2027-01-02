@@ -13,11 +13,13 @@
 //!   Base value is i64 LE, operands are i64 LE deltas. Result = base + sum(deltas).
 //!   Used for node degree cache, analytics counters. Conflict-free by construction.
 
+use coordinode_core::budget::{BatchedWork, BudgetStop, MemoryCharge, table_bytes, table_growth};
 use coordinode_core::graph::doc_delta::{
-    DocDelta, PREFIX_DOC_DELTA, PREFIX_DOC_DELTA_0_10, PREFIX_NODE_RECORD, PathTarget,
+    DocDelta, Growth, PREFIX_DOC_DELTA, PREFIX_DOC_DELTA_0_10, PREFIX_NODE_RECORD, PathTarget,
 };
 use coordinode_core::graph::edge::PostingList;
 use coordinode_core::graph::node::NodeRecord;
+use coordinode_core::graph::types::{Value, document_copied_bytes};
 use lsm_tree::{Error as LsmError, MergeOperator, UserValue};
 
 /// Tag bytes for merge operand encoding.
@@ -218,16 +220,6 @@ impl DocumentMerge {
             _ => None,
         };
 
-        // Lazily-initialized rmpv representation of rec.extra for batching.
-        //
-        // Extra-targeting path deltas (SetPath, DeletePath, ArrayPush, Increment)
-        // all require HashMap → rmpv → HashMap conversion. Processing them one by one
-        // costs one full round-trip per delta. By accumulating changes in an in-progress
-        // rmpv::Value, consecutive Extra deltas share a single extra_to_rmpv + rmpv_to_extra
-        // pair regardless of count. The doc is lazily created on first Extra delta and
-        // flushed back to rec.extra only when the record base resets or at the end.
-        let mut extra_doc: Option<rmpv::Value> = None;
-
         // Apply each operand in chronological (seqno) order.
         for operand in operands {
             if operand.is_empty() {
@@ -236,10 +228,6 @@ impl DocumentMerge {
 
             match operand[0] {
                 PREFIX_NODE_RECORD => {
-                    // Flush pending Extra doc into the current record before reset.
-                    if let (Some(doc), Some(rec)) = (extra_doc.take(), &mut record) {
-                        rmpv_to_extra(rec, &doc);
-                    }
                     // Pre-merged NodeRecord from a previous compaction or a new PUT.
                     // This supersedes the current base — use it as the new base.
                     record = Some(decode_node_record(operand)?);
@@ -252,27 +240,19 @@ impl DocumentMerge {
                     // away but merge operands remain, create a minimal empty record.
                     let rec = record.get_or_insert_with(|| NodeRecord::with_labels(Vec::new()));
 
-                    apply_delta_to_record_batched(rec, &delta, &mut extra_doc);
+                    apply_delta(rec, &delta);
                 }
                 // An operand of release 0.10, whose paths were walked by
                 // other rules: never applied here. A store holding one was
                 // not brought forward by the offline migration.
                 PREFIX_DOC_DELTA_0_10 => return Err(LsmError::MergeOperator),
                 _ => {
-                    // Unknown prefix — flush and treat as legacy NodeRecord.
-                    if let (Some(doc), Some(rec)) = (extra_doc.take(), &mut record) {
-                        rmpv_to_extra(rec, &doc);
-                    }
+                    // Unknown prefix: a record without one.
                     let rec =
                         NodeRecord::from_msgpack(operand).map_err(|_| LsmError::MergeOperator)?;
                     record = Some(rec);
                 }
             }
-        }
-
-        // Final flush: write accumulated Extra doc back to rec.extra.
-        if let (Some(doc), Some(rec)) = (extra_doc, &mut record) {
-            rmpv_to_extra(rec, &doc);
         }
 
         // Encode the merged result with the 0x00 prefix.
@@ -307,208 +287,538 @@ fn encode_node_record(rec: &NodeRecord) -> Result<Vec<u8>, LsmError> {
     Ok(buf)
 }
 
-/// Apply a DocDelta to a NodeRecord, accumulating Extra-targeting deltas into
-/// an in-progress rmpv document to avoid redundant round-trips.
-///
-/// `extra_doc` is the caller-owned lazy representation of `rec.extra` as an
-/// `rmpv::Value::Map`. When `Some`, Extra-targeting deltas are applied directly
-/// to it without re-serializing `rec.extra`. When `None`, it is lazily created
-/// on the first Extra delta via `extra_to_rmpv`.
-///
-/// **The caller is responsible for flushing `extra_doc` back to `rec.extra`**
-/// (via `rmpv_to_extra`) after all deltas are processed and before any base
-/// record reset. A typical call site looks like:
-///
-/// ```ignore
-/// let mut extra_doc = None;
-/// for delta in deltas {
-///     apply_delta_to_record_batched(rec, delta, &mut extra_doc);
-/// }
-/// if let Some(doc) = extra_doc.take() {
-///     rmpv_to_extra(rec, &doc);
-/// }
-/// ```
-///
-/// ## Batch effect
-///
-/// With N Extra-targeting deltas, the cost is:
-/// - **Before**: N × (extra_to_rmpv + delta.apply + rmpv_to_extra)
-/// - **After**: 1 × extra_to_rmpv + N × delta.apply + 1 × rmpv_to_extra
-///
-/// PropField and RemoveProperty deltas are always applied immediately and
-/// do not interact with `extra_doc`.
-fn apply_delta_to_record_batched(
-    rec: &mut NodeRecord,
-    delta: &DocDelta,
-    extra_doc: &mut Option<rmpv::Value>,
-) {
-    match delta {
-        DocDelta::RemoveProperty { target, key } => {
-            remove_property(rec, target, key.as_deref(), extra_doc);
-            return;
+/// Where a property of a record lies: under its field id, or by its name
+/// among the undeclared ones.
+#[derive(Clone, Copy)]
+enum Place<'d> {
+    Field(u32),
+    Name(&'d str),
+}
+
+impl<'d> Place<'d> {
+    /// The property `target` and `key` name; `None` for an undeclared one
+    /// without a name.
+    fn of(target: &PathTarget, key: Option<&'d str>) -> Option<Self> {
+        match target {
+            PathTarget::PropField(field) => Some(Self::Field(*field)),
+            PathTarget::Extra => key.map(Self::Name),
         }
-        DocDelta::SetProperty { target, key, value } => {
-            set_property(rec, target, key.as_deref(), value, extra_doc);
-            return;
-        }
-        _ => {}
     }
 
-    match delta.target() {
-        PathTarget::Extra => {
-            // Lazily initialize the rmpv doc from rec.extra on first Extra delta.
-            // Subsequent Extra deltas reuse the same doc — no redundant round-trip.
-            let doc = extra_doc.get_or_insert_with(|| extra_to_rmpv(rec));
-            delta.apply(doc);
-        }
-        PathTarget::PropField(field_id) => {
-            // PropField deltas operate on rec.props and don't interact with
-            // rec.extra or extra_doc — no flush needed.
-            // A property without a value has no document: the delta makes
-            // what it writes, and one that changes nothing leaves the
-            // property without a value.
-            // A null the property holds is a value the delta meets, not
-            // an absence.
-            let mut held = rec.props.get(field_id).map(value_to_rmpv);
-            if delta.apply_to_held(&mut held)
-                && let Some(doc) = &held
-            {
-                rec.set(*field_id, rmpv_to_value(doc));
+    /// The property a delta addressed by a path changes, and the path below
+    /// it: that of an undeclared one starts with its name. `None` for a path
+    /// that names no property.
+    fn below(delta: &'d DocDelta) -> Option<(Self, &'d [String])> {
+        match delta.target() {
+            PathTarget::PropField(field) => Some((Self::Field(*field), delta.path())),
+            PathTarget::Extra => {
+                let (name, below) = delta.path().split_first()?;
+                Some((Self::Name(name), below))
             }
         }
+    }
+
+    fn get(self, rec: &NodeRecord) -> Option<&Value> {
+        match self {
+            Self::Field(field) => rec.props.get(&field),
+            Self::Name(name) => rec.extra.as_ref()?.get(name),
+        }
+    }
+
+    fn get_mut(self, rec: &mut NodeRecord) -> Option<&mut Value> {
+        match self {
+            Self::Field(field) => rec.props.get_mut(&field),
+            Self::Name(name) => rec.extra.as_mut()?.get_mut(name),
+        }
+    }
+
+    fn set(self, rec: &mut NodeRecord, value: Value) {
+        match self {
+            Self::Field(field) => rec.set(field, value),
+            Self::Name(name) => rec.set_extra(name, value),
+        }
+    }
+
+    fn remove(self, rec: &mut NodeRecord) -> Option<Value> {
+        match self {
+            Self::Field(field) => rec.remove(field),
+            Self::Name(name) => rec.remove_extra(name),
+        }
+    }
+
+    /// What the property allocates in `rec`, its name included.
+    fn held_bytes(self, rec: &NodeRecord) -> u64 {
+        match self {
+            Self::Field(field) => rec.props.get(&field).map_or(0, allocated),
+            Self::Name(name) => rec
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.get_key_value(name))
+                .map_or(0, |(name, value)| name.capacity() as u64 + allocated(value)),
+        }
+    }
+
+    /// The entries and the room of the table the property lies in.
+    fn table(self, rec: &NodeRecord) -> (usize, usize) {
+        match (self, &rec.extra) {
+            (Self::Field(_), _) => (rec.props.len(), rec.props.capacity()),
+            (Self::Name(_), Some(extra)) => (extra.len(), extra.capacity()),
+            (Self::Name(_), None) => (0, 0),
+        }
+    }
+
+    fn table_bytes(self, rec: &NodeRecord) -> u64 {
+        self.bytes_for(self.table(rec).1)
+    }
+
+    fn bytes_for(self, room: usize) -> u64 {
+        match self {
+            Self::Field(_) => table_bytes::<(u32, Value)>(room),
+            Self::Name(_) => table_bytes::<(String, Value)>(room),
+        }
+    }
+
+    /// What the table takes to hold this property too, the copy of its name
+    /// included, and what it leaves.
+    fn one_more(self, rec: &NodeRecord) -> Growth {
+        let (len, room) = self.table(rec);
+        let (table, name) = match self {
+            Self::Field(_) => (table_growth::<(u32, Value)>(len, room), 0),
+            Self::Name(name) => (table_growth::<(String, Value)>(len, room), name.len()),
+        };
+        Growth {
+            taken: table + name as u64,
+            freed: if table == 0 { 0 } else { self.bytes_for(room) },
+        }
+    }
+
+    /// Bytes of the table a removal may move the others to, beside the one
+    /// they are in until then; nothing when it leaves the room of a table of
+    /// the same size.
+    fn one_less(self, rec: &NodeRecord) -> u64 {
+        let (len, room) = self.table(rec);
+        if len == 0 || self.bytes_for(room - 1) == self.bytes_for(room) {
+            return 0;
+        }
+        self.bytes_for(len - 1)
     }
 }
 
-/// Remove property `target` (overflow key `key`) from the record, or from
-/// the in-progress overflow document when one is pending, which keeps the
-/// document's order.
-fn remove_property(
-    rec: &mut NodeRecord,
-    target: &PathTarget,
-    key: Option<&str>,
-    extra_doc: &mut Option<rmpv::Value>,
-) {
-    match target {
-        PathTarget::PropField(field_id) => {
-            rec.props.remove(field_id);
+/// Apply `delta` to `rec`. A delta addressed by a path changes the one
+/// property it leads into and leaves the others as they are stored, their
+/// types included: a document has fewer types than a record. Returns whether
+/// `rec` was changed.
+fn apply_delta(rec: &mut NodeRecord, delta: &DocDelta) -> bool {
+    match delta {
+        DocDelta::RemoveProperty { target, key } => Place::of(target, key.as_deref())
+            .and_then(|place| place.remove(rec))
+            .is_some(),
+        DocDelta::SetProperty { target, key, value } => {
+            let Some(place) = Place::of(target, key.as_deref()) else {
+                return false;
+            };
+            place.set(rec, value.clone());
+            true
         }
-        PathTarget::Extra => match extra_doc {
-            Some(doc) => {
-                if let (rmpv::Value::Map(entries), Some(k)) = (doc, key) {
-                    let rmpv_key = rmpv::Value::String(rmpv::Utf8String::from(k));
-                    entries.retain(|(ek, _)| ek != &rmpv_key);
-                }
-            }
-            // No pending doc: apply directly to rec.extra.
-            None => {
-                if let (Some(extra), Some(k)) = (&mut rec.extra, key) {
-                    extra.remove(k);
-                    if extra.is_empty() {
-                        rec.extra = None;
-                    }
-                }
-            }
+        _ => match (Place::below(delta), delta) {
+            (Some((place, below)), _) => apply_below(rec, place, below, delta),
+            // The root of the undeclared properties: all of them are set.
+            (None, DocDelta::SetPath { value, .. }) => set_all_extra(rec, value),
+            (None, _) => false,
         },
     }
 }
 
-/// Replace property `target` (overflow key `key`) with a typed `value`. An
-/// overflow key is set on the record itself, so a pending overflow document
-/// is folded first: the set lands after it and keeps its type, which the
-/// document form of the overflow map would not.
-fn set_property(
-    rec: &mut NodeRecord,
-    target: &PathTarget,
-    key: Option<&str>,
-    value: &coordinode_core::graph::types::Value,
-    extra_doc: &mut Option<rmpv::Value>,
-) {
-    match target {
-        PathTarget::PropField(field_id) => rec.set(*field_id, value.clone()),
-        PathTarget::Extra => {
-            if let Some(doc) = extra_doc.take() {
-                rmpv_to_extra(rec, &doc);
-            }
-            if let Some(k) = key {
-                rec.set_extra(k, value.clone());
-            }
-        }
+/// Whether `delta`, addressed by a path, removes the whole of the property at
+/// `place`: an undeclared one is a field of the document they make together.
+fn removes_whole(place: Place<'_>, below: &[String], delta: &DocDelta) -> bool {
+    matches!(
+        (delta, place, below),
+        (DocDelta::DeletePath { .. }, Place::Name(_), [])
+    )
+}
+
+/// Apply `delta` at `below` of the property at `place`. One without a value
+/// has no document: the delta makes what it writes, and one that changes
+/// nothing leaves the property without a value. A null the property holds is
+/// a value the delta meets, not an absence.
+fn apply_below(rec: &mut NodeRecord, place: Place<'_>, below: &[String], delta: &DocDelta) -> bool {
+    if removes_whole(place, below, delta) {
+        return place.remove(rec).is_some();
     }
+    if let Some(Value::Document(document)) = place.get_mut(rec)
+        && (document.is_map() || document.is_array())
+    {
+        // Changed where it lies, however large it is: a copy to apply the
+        // delta to would replace it only to be equal but for what the delta
+        // changes.
+        let mut held = Some(core::mem::replace(document, rmpv::Value::Nil));
+        let changed = delta.apply_held(&mut held, below);
+        *document = held.unwrap_or(rmpv::Value::Nil);
+        if !(document.is_map() || document.is_array()) {
+            // The whole of it was replaced by a plain value.
+            let plain = rmpv_to_value(document);
+            place.set(rec, plain);
+        }
+        return changed;
+    }
+    let mut held = place.get(rec).map(Value::to_rmpv);
+    let changed = delta.apply_held(&mut held, below);
+    if changed && let Some(doc) = &held {
+        place.set(rec, rmpv_to_value(doc));
+    }
+    changed
 }
 
 /// Apply a sequence of `DocDelta` operands to a `NodeRecord` in memory.
 ///
-/// Mirrors the `DocumentMerge` LSM merge path but operates on a pre-loaded
-/// record. Callers use this when they need to materialise the post-delta
-/// state synchronously rather than queue merge operands — the canonical
-/// case is the temporal close+open path, where a nested
-/// `SET n.doc.a.b = …` on a temporal node must produce the full new-version
-/// NodeRecord (not a merge operand on the non-temporal key).
-///
-/// Batches Extra-targeting deltas through a shared `rmpv` representation
-/// for the same throughput characteristic as the merge operator.
-/// PropField and RemoveProperty deltas are applied immediately.
+/// What the `DocumentMerge` merge path does, on a pre-loaded record. Callers
+/// use this when they need to materialise the post-delta state synchronously
+/// rather than queue merge operands: the canonical case is the temporal
+/// close+open path, where a nested `SET n.doc.a.b = …` on a temporal node
+/// must produce the full new-version NodeRecord (not a merge operand on the
+/// non-temporal key).
 pub fn apply_doc_deltas_to_record(rec: &mut NodeRecord, deltas: &[DocDelta]) {
-    let mut extra_doc: Option<rmpv::Value> = None;
     for delta in deltas {
-        apply_delta_to_record_batched(rec, delta, &mut extra_doc);
-    }
-    if let Some(doc) = extra_doc {
-        rmpv_to_extra(rec, &doc);
+        apply_delta(rec, delta);
     }
 }
 
-/// Convert NodeRecord's extra map to an rmpv::Value::Map for delta application.
-fn extra_to_rmpv(rec: &NodeRecord) -> rmpv::Value {
-    match &rec.extra {
-        Some(extra) => {
-            let entries: Vec<(rmpv::Value, rmpv::Value)> = extra
-                .iter()
-                .map(|(k, v)| {
-                    let key = rmpv::Value::String(k.as_str().into());
-                    let val = value_to_rmpv(v);
-                    (key, val)
-                })
-                .collect();
-            rmpv::Value::Map(entries)
-        }
-        None => rmpv::Value::Map(Vec::new()),
-    }
-}
+/// Bytes of a delta decoded or applied that count as one unit of work beside
+/// the delta itself.
+const WORK_BYTES: u64 = 1024;
 
-/// Write back an rmpv::Value::Map to NodeRecord's extra map.
-fn rmpv_to_extra(rec: &mut NodeRecord, doc: &rmpv::Value) {
-    if let rmpv::Value::Map(entries) = doc {
-        if entries.is_empty() {
-            rec.extra = None;
-        } else {
-            let mut extra = std::collections::HashMap::new();
-            for (k, v) in entries {
-                if let rmpv::Value::String(key) = k
-                    && let Some(s) = key.as_str()
-                {
-                    extra.insert(s.to_string(), rmpv_to_value(v));
+/// [`apply_doc_deltas_to_record`] with everything it allocates paid before it
+/// is allocated: the value each delta brings, the list, map or table it has
+/// to grow, and the forms made on the way. What a delta replaces is given
+/// back with it, so deltas that change one thing over and over take no more
+/// than one of them. `charge` pays for `rec`, and in the end for what it has
+/// become.
+///
+/// # Errors
+///
+/// The refusal of the budget, or the query stopped on the way; `rec` then has
+/// the deltas before that, and is not to be used.
+pub fn apply_doc_deltas_charged(
+    rec: &mut NodeRecord,
+    deltas: &[DocDelta],
+    charge: &mut MemoryCharge<'_>,
+) -> Result<(), BudgetStop> {
+    let budget = charge.budget();
+    let mut work = BatchedWork::new(budget);
+    let (paid_before, held_before) = (charge.bytes(), rec.held_bytes());
+    for delta in deltas {
+        work.add(1 + delta.value_bytes() / WORK_BYTES)?;
+        match delta {
+            DocDelta::SetProperty { target, key, value } => {
+                let Some(place) = Place::of(target, key.as_deref()) else {
+                    continue;
+                };
+                let mut growth = match place.get(rec) {
+                    Some(old) => Growth {
+                        taken: 0,
+                        freed: allocated(old),
+                    },
+                    None => place.one_more(rec),
+                };
+                growth.taken += value.copied_bytes();
+                charge.grow(growth.taken)?;
+                apply_delta(rec, delta);
+                charge.shrink(growth.freed);
+            }
+            DocDelta::RemoveProperty { target, key } => {
+                if let Some(place) = Place::of(target, key.as_deref()) {
+                    remove_charged(rec, place, charge)?;
                 }
             }
-            rec.extra = Some(extra);
+            _ => {
+                // Looks through maps and lists of a length not known here.
+                budget.check()?;
+                match (Place::below(delta), delta) {
+                    (Some((place, below)), _) if removes_whole(place, below, delta) => {
+                        remove_charged(rec, place, charge)?;
+                    }
+                    (Some((place, below)), _) => {
+                        change_property(rec, place, below, delta, charge)?;
+                    }
+                    (None, DocDelta::SetPath { value, .. }) => {
+                        let made = all_extra_bytes(value);
+                        charge.grow(made)?;
+                        let paid = made + rec.held_bytes();
+                        set_all_extra(rec, value);
+                        // What was replaced, and fields of a name twice.
+                        charge.shrink(paid - rec.held_bytes());
+                    }
+                    (None, _) => {}
+                }
+            }
         }
+    }
+    work.hand_over()?;
+    // The charge moves by what the record does, whatever it held besides.
+    let (paid, due) = (charge.bytes() + held_before, paid_before + rec.held_bytes());
+    if due > paid {
+        charge.grow(due - paid)?;
+    } else {
+        charge.shrink(paid - due);
+    }
+    Ok(())
+}
+
+/// The place of a value in a list or a map of a document.
+const RMPV_SLOT: u64 = core::mem::size_of::<rmpv::Value>() as u64;
+
+/// What `value` allocates beside its own size.
+fn allocated(value: &Value) -> u64 {
+    value.held_bytes() - core::mem::size_of::<Value>() as u64
+}
+
+/// Remove the property at `place` of `rec`, which `charge` pays for before and
+/// after.
+fn remove_charged(
+    rec: &mut NodeRecord,
+    place: Place<'_>,
+    charge: &mut MemoryCharge<'_>,
+) -> Result<(), BudgetStop> {
+    if place.get(rec).is_none() {
+        return Ok(());
+    }
+    let before = place.held_bytes(rec) + place.table_bytes(rec);
+    // The smaller table the others may move to.
+    let _smaller = charge.budget().reserve(place.one_less(rec))?;
+    place.remove(rec);
+    charge.shrink(before - place.table_bytes(rec));
+    Ok(())
+}
+
+/// What applying `delta` at `below` of `doc` where it lies takes, and what it
+/// gives back when it changes it. A value put in is a copy, moved into a slot the
+/// document has or grows by.
+fn change_in_document(delta: &DocDelta, doc: &rmpv::Value, below: &[String]) -> Growth {
+    let mut growth = delta.growth_at(Some(doc), below);
+    growth.freed += delta.released_at(doc, below);
+    let brought = brought(delta);
+    if brought > 0 {
+        growth.taken += brought;
+        growth.freed += RMPV_SLOT;
+    }
+    growth
+}
+
+/// A copy of the value a delta puts into a document, its own size included; 0
+/// for one that puts none. A value to remove is only looked for.
+fn brought(delta: &DocDelta) -> u64 {
+    match delta {
+        DocDelta::SetPath { .. } | DocDelta::ArrayPush { .. } | DocDelta::ArrayAddToSet { .. } => {
+            delta.value_bytes()
+        }
+        _ => 0,
     }
 }
 
-/// Convert coordinode Value to rmpv::Value for merge processing.
-fn value_to_rmpv(v: &coordinode_core::graph::types::Value) -> rmpv::Value {
-    match v {
-        coordinode_core::graph::types::Value::Null => rmpv::Value::Nil,
-        coordinode_core::graph::types::Value::Bool(b) => rmpv::Value::Boolean(*b),
-        coordinode_core::graph::types::Value::Int(i) => rmpv::Value::Integer((*i).into()),
-        coordinode_core::graph::types::Value::Float(f) => rmpv::Value::F64(*f),
-        coordinode_core::graph::types::Value::String(s) => rmpv::Value::String(s.as_str().into()),
-        coordinode_core::graph::types::Value::Document(d) => d.clone(),
-        coordinode_core::graph::types::Value::Array(arr) => {
-            rmpv::Value::Array(arr.iter().map(value_to_rmpv).collect())
-        }
-        _ => rmpv::Value::Nil, // Other types not relevant for document merge.
+/// What the property value made of `doc` ([`rmpv_to_value`]) allocates.
+fn made_bytes(doc: &rmpv::Value) -> u64 {
+    match doc {
+        rmpv::Value::String(text) => text.as_bytes().len() as u64,
+        rmpv::Value::Binary(bytes) => bytes.len() as u64,
+        rmpv::Value::Array(_) | rmpv::Value::Map(_) => document_copied_bytes(doc),
+        _ => 0,
     }
+}
+
+/// Apply `delta` at `below` of the property at `place` of `rec`, which
+/// `charge` pays for before and after.
+fn change_property(
+    rec: &mut NodeRecord,
+    place: Place<'_>,
+    below: &[String],
+    delta: &DocDelta,
+    charge: &mut MemoryCharge<'_>,
+) -> Result<(), BudgetStop> {
+    let replaced = matches!(delta, DocDelta::SetPath { .. }) && below.is_empty();
+    let held = place.get(rec);
+    let in_place = match held {
+        Some(Value::Document(doc)) if doc.is_map() || doc.is_array() => Some(doc),
+        _ => None,
+    };
+    if let Some(doc) = in_place
+        && !replaced
+    {
+        let growth = change_in_document(delta, doc, below);
+        charge.grow(growth.taken)?;
+        let changed = apply_below(rec, place, below, delta);
+        charge.shrink(if changed { growth.freed } else { growth.taken });
+        return Ok(());
+    }
+
+    // The document the property is read into, unless it is one already.
+    let read = match (held, in_place) {
+        (Some(value), None) => value.rmpv_bytes(),
+        _ => 0,
+    };
+    let brought = brought(delta);
+    // The document as the delta leaves it, and what it takes on the way.
+    let (left, passing_bytes) = match (delta, held) {
+        (DocDelta::SetPath { value, .. }, _) if replaced => (made_bytes(value), read + brought),
+        (_, None) => {
+            let made = RMPV_SLOT + delta.growth_at(None, below).taken + brought;
+            (made, made)
+        }
+        // A list in it may double, and maps down to the value may be made.
+        (_, Some(_)) => {
+            let made = delta.growth_at(None, below).taken + brought;
+            (read + RMPV_SLOT + made, 3 * read + made)
+        }
+    };
+    let entry = match held {
+        Some(_) => 0,
+        None => place.one_more(rec).taken,
+    };
+    let holds = |rec: &NodeRecord| place.held_bytes(rec) + place.table_bytes(rec);
+    let before = holds(rec);
+    let taken = left + entry;
+    let mut passing = charge.empty_like();
+    passing.grow(passing_bytes)?;
+    charge.grow(taken)?;
+    apply_below(rec, place, below, delta);
+    // Both were bounds: what was replaced and what was not needed go back.
+    let paid = taken + before;
+    let after = holds(rec);
+    if paid > after {
+        charge.shrink(paid - after);
+    }
+    Ok(())
+}
+
+/// Why the document deltas of a node were not decoded.
+#[derive(Debug, thiserror::Error)]
+pub enum DeltaOperandError {
+    /// The refusal of the budget, before the delta was decoded.
+    #[error(transparent)]
+    Budget(#[from] BudgetStop),
+    /// An operand of another kind.
+    #[error("operand without the document-delta prefix")]
+    NotADelta,
+    /// Bytes that are no delta.
+    #[error("{0}")]
+    Undecodable(#[from] rmp_serde::decode::Error),
+}
+
+/// The labels the stored node record `bytes` has, paid by `charge` before
+/// they are decoded. No document delta changes them.
+///
+/// # Errors
+///
+/// The refusal of the budget, or bytes that are no record.
+pub fn node_labels_charged(
+    bytes: &[u8],
+    charge: &mut MemoryCharge<'_>,
+) -> Result<Vec<coordinode_core::schema::label_id::LabelId>, DeltaOperandError> {
+    let count = NodeRecord::labels_len_from_msgpack(bytes)?;
+    charge.grow(
+        (count * core::mem::size_of::<coordinode_core::schema::label_id::LabelId>()) as u64,
+    )?;
+    Ok(NodeRecord::labels_from_msgpack(bytes)?)
+}
+
+/// The document deltas `operands` encode, in their order, each paid for by
+/// `charge` with the list of them before it is decoded.
+///
+/// # Errors
+///
+/// The refusal of the budget, or an operand that is no document delta.
+pub fn decode_delta_operands<'o>(
+    operands: impl Iterator<Item = &'o [u8]>,
+    charge: &mut MemoryCharge<'_>,
+) -> Result<Vec<DocDelta>, DeltaOperandError> {
+    const DELTA: u64 = core::mem::size_of::<DocDelta>() as u64;
+    let mut work = BatchedWork::new(charge.budget());
+    let mut deltas: Vec<DocDelta> = Vec::new();
+    for operand in operands {
+        work.add(1 + operand.len() as u64 / WORK_BYTES)?;
+        let Some((&PREFIX_DOC_DELTA, body)) = operand.split_first() else {
+            return Err(DeltaOperandError::NotADelta);
+        };
+        if deltas.len() == deltas.capacity() {
+            let old = deltas.capacity();
+            let room = (2 * old).max(4);
+            charge.grow(room as u64 * DELTA)?;
+            deltas.reserve_exact(room - old);
+            charge.shrink(old as u64 * DELTA);
+        }
+        charge.grow(DocDelta::decode_bound(body)? as u64)?;
+        deltas.push(DocDelta::decode(body)?);
+    }
+    work.hand_over()?;
+    Ok(deltas)
+}
+
+/// The properties `fields` and the undeclared ones `names` of the node record
+/// `bytes` encode, as the document deltas `operands` leave them. Its labels
+/// are left out, and other values, of any size, are passed over where they
+/// lie, in the record and in the deltas. `charge` pays for what the record
+/// returned holds past its own struct, before it is made.
+///
+/// # Errors
+///
+/// The refusal of the budget, or bytes that are no record or no delta.
+pub fn project_node_charged<'o>(
+    bytes: &[u8],
+    operands: impl Iterator<Item = &'o [u8]>,
+    (fields, names): (&[u32], &[&str]),
+    charge: &mut MemoryCharge<'_>,
+) -> Result<NodeRecord, DeltaOperandError> {
+    let bound = NodeRecord::projection_bound(bytes, fields, names)? as u64;
+    charge.grow(bound)?;
+    let mut record = NodeRecord::project_from_msgpack(bytes, fields, names)?;
+    let held = record.held_bytes() - core::mem::size_of::<NodeRecord>() as u64;
+    if held > bound {
+        charge.grow(held - bound)?;
+    } else {
+        charge.shrink(bound - held);
+    }
+    for operand in operands {
+        charge.budget().work(1)?;
+        let Some((&PREFIX_DOC_DELTA, body)) = operand.split_first() else {
+            return Err(DeltaOperandError::NotADelta);
+        };
+        if DocDelta::touches(body, fields, names)? {
+            let mut decoded = charge.empty_like();
+            let delta = decode_delta_operands(core::iter::once(operand), &mut decoded)?;
+            apply_doc_deltas_charged(&mut record, &delta, charge)?;
+        }
+    }
+    Ok(record)
+}
+
+/// Make the fields of `doc` the undeclared properties of `rec`, in place of
+/// those it has; a value without fields changes nothing.
+fn set_all_extra(rec: &mut NodeRecord, doc: &rmpv::Value) -> bool {
+    let rmpv::Value::Map(entries) = doc else {
+        return false;
+    };
+    rec.extra = None;
+    if !entries.is_empty() {
+        let mut extra = std::collections::HashMap::with_capacity(entries.len());
+        for (name, value) in entries {
+            if let Some(name) = name.as_str() {
+                extra.insert(name.to_string(), rmpv_to_value(value));
+            }
+        }
+        rec.extra = Some(extra);
+    }
+    true
+}
+
+/// What the map [`set_all_extra`] makes of `doc` allocates.
+fn all_extra_bytes(doc: &rmpv::Value) -> u64 {
+    let rmpv::Value::Map(entries) = doc else {
+        return 0;
+    };
+    let made = entries
+        .iter()
+        .map(|(name, value)| made_bytes(name) + made_bytes(value));
+    table_bytes::<(String, Value)>(entries.len()) + made.sum::<u64>()
 }
 
 /// Convert rmpv::Value back to coordinode Value.

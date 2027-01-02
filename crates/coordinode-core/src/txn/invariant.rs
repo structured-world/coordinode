@@ -838,12 +838,14 @@ impl Eq for ClaimSet {}
 /// One entry of [`ClaimSet`]'s index, as its table holds it.
 type ScopeSlot = (u64, smallvec::SmallVec<[u32; 1]>);
 
-/// The key [`ClaimSet`] indexes a claim's scope by. A unique value's is
-/// computed from its parts, so a value can be looked up from a borrowed
-/// tuple ([`ClaimSet::holds_unique`]); any other scope's is its hash.
+/// The key [`ClaimSet`] indexes a claim's scope by. A unique value's and a
+/// label schema's are computed from their parts, so either can be looked up
+/// from borrowed ones ([`ClaimSet::holds_unique`],
+/// [`ClaimSet::holds_label_schema`]); any other scope's is its hash.
 fn scope_key(scope: &ClaimScope) -> u64 {
     match scope {
         ClaimScope::UniqueValue { generation, tuple } => unique_key(*generation, tuple),
+        ClaimScope::LabelSchema { namespace, label } => label_schema_key(*namespace, label),
         other => {
             use core::hash::BuildHasher;
             rustc_hash::FxBuildHasher.hash_one(other)
@@ -855,6 +857,12 @@ fn scope_key(scope: &ClaimScope) -> u64 {
 fn unique_key(generation: GenerationId, tuple: &[u8]) -> u64 {
     use core::hash::BuildHasher;
     rustc_hash::FxBuildHasher.hash_one((generation, tuple))
+}
+
+/// [`scope_key`] of the schema of `label` in `namespace`.
+fn label_schema_key(namespace: NamespaceId, label: &str) -> u64 {
+    use core::hash::BuildHasher;
+    rustc_hash::FxBuildHasher.hash_one((namespace, label))
 }
 
 impl ClaimSet {
@@ -876,6 +884,18 @@ impl ClaimSet {
         slots.push(self.claims.len() as u32);
         self.claims.push(claim);
         true
+    }
+
+    /// How many claims to make room for so that one more fits: none while one
+    /// does, and otherwise as many as are held, so that stating them one by
+    /// one moves each a constant number of times.
+    pub fn more_to_fit_one(&self) -> usize {
+        let len = self.claims.len();
+        if len < self.claims.capacity() && self.by_scope.len() < self.by_scope.capacity() {
+            0
+        } else {
+            len.max(4)
+        }
     }
 
     /// The bytes holding `more` claims beside those held can take, at most:
@@ -941,6 +961,31 @@ impl ClaimSet {
                         &claim.scope,
                         ClaimScope::UniqueValue { generation: g, tuple: t }
                             if *g == generation && t.as_slice() == tuple
+                    ) && claim.predicate == *predicate
+                        && claim.schema_revision == revision
+                })
+            })
+    }
+
+    /// Whether the set holds the claim on the schema of `label` in
+    /// `namespace` with `predicate`, under `revision`: what stating it would
+    /// add nothing to, asked without building the claim.
+    pub fn holds_label_schema(
+        &self,
+        namespace: NamespaceId,
+        label: &str,
+        predicate: &ClaimPredicate,
+        revision: u64,
+    ) -> bool {
+        self.by_scope
+            .get(&label_schema_key(namespace, label))
+            .is_some_and(|slots| {
+                slots.iter().any(|&at| {
+                    let claim = &self.claims[at as usize];
+                    matches!(
+                        &claim.scope,
+                        ClaimScope::LabelSchema { namespace: n, label: l }
+                            if *n == namespace && l == label
                     ) && claim.predicate == *predicate
                         && claim.schema_revision == revision
                 })

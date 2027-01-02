@@ -450,16 +450,46 @@ async fn match_set_persists_across_queries() {
 ///      - Fix: `out_row.insert` must live inside the `if let Some` block.
 ///   3. MATCH the node → must return 0 rows (node is deleted, 'ghost' was never written).
 ///
+/// A temporal node is deleted by a tombstone version, which the SET must leave in place:
+/// opening a version there would bring the node back.
+///
 /// Invariant tested: RETURN must only reflect writes that were actually committed to storage.
 #[tokio::test]
 async fn set_after_delete_must_not_show_unwritten_value() {
     let server = CoordinodeProcess::start().await;
     let mut client = server.application().await;
+    set_after_delete_shows_nothing_unwritten(&mut client).await;
+    drop(client);
+    server.stop().await;
 
-    // Step 1: create node.
+    let server = CoordinodeProcess::start().await;
+    let mut client = server.application().await;
     cypher_q(
         &mut client,
-        "MERGE (n:SetAfterDelete {id: 'x'}) SET n.status = 'original'",
+        "CREATE NODE TYPE SetAfterDelete TEMPORAL WITH \
+         (id: STRING, status: STRING, valid_from: INT, valid_to: INT)",
+    )
+    .await;
+    set_after_delete_shows_nothing_unwritten(&mut client).await;
+    // The node is in the history before its deletion, as it was then.
+    let before = cypher_q(
+        &mut client,
+        "MATCH (n:SetAfterDelete) WHERE temporal_active_at(n, 1) RETURN n.status AS s",
+    )
+    .await;
+    let before: Vec<_> = before.iter().map(|row| str_val(row, "s")).collect();
+    assert_eq!(before, [Some("original".to_string())]);
+    drop(client);
+    server.stop().await;
+}
+
+/// The steps above through `client`, for whose server the type of the node may
+/// be temporal.
+async fn set_after_delete_shows_nothing_unwritten(client: &mut CoordinodeClient) {
+    // Step 1: create node.
+    cypher_q(
+        client,
+        "CREATE (n:SetAfterDelete {id: 'x', status: 'original', valid_from: 1})",
     )
     .await;
 
@@ -490,18 +520,16 @@ async fn set_after_delete_must_not_show_unwritten_value() {
 
     // Step 3: node must not exist — DELETE must have been applied.
     let after = cypher_q(
-        &mut client,
+        client,
         "MATCH (n:SetAfterDelete {id: 'x'}) RETURN n.status AS s",
     )
     .await;
     assert_eq!(
         after.len(),
         0,
-        "node must be gone after DELETE — expected 0 rows, got {:?}",
+        "node must be gone after DELETE, got {:?}",
         after.iter().map(|r| str_val(r, "s")).collect::<Vec<_>>()
     );
-    drop(client);
-    server.stop().await;
 }
 
 /// Regression test: MATCH+SET must persist when a B-tree index is present.

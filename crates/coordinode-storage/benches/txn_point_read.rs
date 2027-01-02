@@ -80,7 +80,7 @@ fn bench_txn_reads(c: &mut Criterion) {
     c.bench_function("txn_scan/paged_1k", |b| {
         b.iter(|| {
             let page = txn
-                .prefix_scan_paged(Partition::Node, b"bench:scan:", None, 1000)
+                .prefix_scan_paged(&[Partition::Node], b"bench:scan:", None, 1000)
                 .expect("scan");
             std::hint::black_box(page.rows.len());
         })

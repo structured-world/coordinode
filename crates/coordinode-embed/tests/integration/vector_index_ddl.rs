@@ -3731,6 +3731,154 @@ fn a_transaction_across_a_create_is_judged_by_the_index_when_it_commits() {
     }
 }
 
+/// Run `query` on the shared handle within `options`, and `meanwhile` once its
+/// nodes were judged and before it asks to be admitted.
+fn run_with_a_step_after_judging(
+    db: &Database,
+    query: &str,
+    options: &coordinode_embed::db::StatementOptions,
+    meanwhile: impl FnOnce(),
+) -> Result<(), DatabaseError> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (judged, judges) = std::sync::mpsc::channel();
+    let (go, going) = std::sync::mpsc::channel::<()>();
+    let (step, first) = (
+        parking_lot::Mutex::new((judged, going)),
+        AtomicBool::new(true),
+    );
+    *coordinode_query::executor::runner::AFTER_JUDGED.lock() = Some(Arc::new(move || {
+        if first.swap(false, Ordering::SeqCst) {
+            let step = step.lock();
+            step.0.send(()).unwrap_or_default();
+            step.1.recv_timeout(SOON).unwrap_or_default();
+        }
+    }));
+    let (reached, written) = std::thread::scope(|scope| {
+        let writing = scope.spawn(|| db.execute_cypher_shared_with(query, None, None, options));
+        let reached = judges.recv_timeout(SOON);
+        if reached.is_ok() {
+            meanwhile();
+        }
+        drop(go);
+        (reached, writing.join().expect("the write"))
+    });
+    *coordinode_query::executor::runner::AFTER_JUDGED.lock() = None;
+    let written = written.map(drop);
+    assert!(reached.is_ok(), "never judged: {written:?}");
+    written
+}
+
+/// A write judged again by an index created before it was admitted pays for
+/// that judgement from its own memory: a statement with room for its write but
+/// none for the large record it changes is refused for memory, with nothing of
+/// it stored, and one with room for both lands. Without the index the smaller
+/// one is enough: it never holds the record. The property it does not name is
+/// whole after either.
+/// Bug prevented: the later judgement had no limit at all, and the scan that
+/// finds the node decoded all of it to change one field.
+#[test]
+fn a_write_judged_again_stays_within_its_memory() {
+    use coordinode_core::budget::BudgetStop;
+    use coordinode_embed::db::StatementOptions;
+
+    // A number takes two bytes at most as stored, and a value as held.
+    const NUMBERS: usize = 100_000;
+    const HELD: usize = NUMBERS * size_of::<Value>();
+    const SMALL: u64 = (HELD / 2) as u64;
+    const WRITE: &str = "MATCH (n:Embed) SET n.meta.seen = 1";
+
+    for (limit, indexed, lands) in [
+        (SMALL, false, true),
+        (SMALL, true, false),
+        (4 * HELD as u64, true, true),
+    ] {
+        let what = format!("{limit} bytes, indexed {indexed}");
+        let (mut db, _dir) = open_db();
+        let numbers = (0..NUMBERS).map(|n| Value::Int((n % 100) as i64));
+        let pad = Value::Array(numbers.collect());
+        db.execute_cypher_with_params(
+            "CREATE (:Embed {vec: [1.0, 0.0], pad: $pad})",
+            [("pad".to_string(), pad.clone())].into(),
+        )
+        .expect("stored before the index");
+        let options = StatementOptions {
+            query_memory_limit: Some(limit),
+            ..StatementOptions::default()
+        };
+        let written = run_with_a_step_after_judging(&db, WRITE, &options, || {
+            if indexed {
+                run_shared(&db, UNDECLARED).expect("create the index");
+            }
+        });
+        match written {
+            Ok(()) => assert!(lands, "{what}: landed"),
+            Err(DatabaseError::Budget(BudgetStop::Memory { limit: held_to, .. })) => {
+                assert!(!lands, "{what}: refused");
+                assert_eq!(held_to, limit, "{what}: by another limit");
+            }
+            Err(other) => panic!("{what}: {other:?}"),
+        }
+        let rows = db
+            .execute_cypher(
+                "MATCH (n:Embed) RETURN n.meta.seen AS seen, n.meta IS NULL AS untouched, \
+                 n.pad AS pad",
+            )
+            .expect("read");
+        let seen = if lands { Value::Int(1) } else { Value::Null };
+        assert_eq!(rows.len(), 1, "{what}");
+        assert_eq!(rows[0].get("seen"), Some(&seen), "{what}");
+        assert_eq!(
+            rows[0].get("untouched"),
+            Some(&Value::Bool(!lands)),
+            "{what}: a refused write left a part"
+        );
+        assert!(rows[0].get("pad") == Some(&pad), "{what}: the pad changed");
+        // The refusal left nothing behind that a later write would meet.
+        db.execute_cypher(WRITE).expect("a write with room");
+    }
+}
+
+/// A write cancelled once an index was created over its label ends where it is
+/// judged again: the vector it carries, which that index cannot take, is never
+/// what it is told. Without the cancellation it is.
+/// Bug prevented: the later judgement did not hear of the cancellation, and
+/// looked at every node of the statement first.
+#[test]
+fn a_cancelled_write_is_not_judged_again() {
+    use coordinode_core::budget::{BudgetStop, CancelFlag};
+    use coordinode_embed::db::StatementOptions;
+
+    for cancelled in [true, false] {
+        let (mut db, _dir) = open_db();
+        db.execute_cypher("CREATE (:Embed {vec: [1.0, 0.0]})")
+            .expect("stored before the index");
+        let cancel = CancelFlag::new();
+        let options = StatementOptions {
+            cancel: Some(cancel.clone()),
+            ..StatementOptions::default()
+        };
+        let query = "UNWIND range(1, 50) AS i CREATE (:Embed {vec: [0.0, 1.0, 0.0]})";
+        let written = run_with_a_step_after_judging(&db, query, &options, || {
+            run_shared(&db, UNDECLARED).expect("create the index");
+            if cancelled {
+                cancel.cancel();
+            }
+        });
+        match written {
+            Err(DatabaseError::Budget(BudgetStop::Cancelled)) => {
+                assert!(cancelled, "nobody cancelled it");
+            }
+            Err(DatabaseError::VectorRefused { error, .. }) => {
+                assert!(!cancelled, "judged after it was cancelled: {error}");
+            }
+            other => panic!("cancelled {cancelled}: {other:?}"),
+        }
+        assert_eq!(embed_count(&mut db), 1, "nothing of it is stored");
+    }
+}
+
 /// A first vector committed while the stored nodes are still to be read waits
 /// for what they say and then ends by itself: no other write and no timer
 /// moves it. Over none it lands and fixes the dimension; over ones of another

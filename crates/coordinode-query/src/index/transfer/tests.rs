@@ -80,7 +80,7 @@ fn admit(env: &TestEnv, descriptor: IndexDescriptor) -> IndexDefinition {
         .expect("admit build");
     commit(&mut txn).expect("commit publication");
     env.registry
-        .register_published(&env.engine, def.clone())
+        .register_published(&env.engine, def.id)
         .expect("register");
     def
 }

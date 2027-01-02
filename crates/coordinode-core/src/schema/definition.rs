@@ -15,6 +15,9 @@ use crate::graph::types::{Value, VectorMetric};
 use crate::index::identity::GenerationId;
 use crate::schema::computed::ComputedSpec;
 use crate::schema::label_id::ImplicationState;
+use crate::schema::names::{quoted, quoted_parts};
+
+mod held;
 
 /// Fields the engine writes itself into every version of a temporal node:
 /// the system-time stamp and a deletion's tombstone flag. A label definition
@@ -81,32 +84,34 @@ impl PropertyDef {
         if self.unordered.is_empty() {
             return None;
         }
+        let name = quoted(&self.name);
         if self.property_type != PropertyType::Document {
             return Some(format!(
-                "property `{}` is {}: only a DOCUMENT property declares unordered members",
-                self.name, self.property_type
+                "property `{name}` is {}: only a DOCUMENT property declares unordered members",
+                self.property_type
             ));
         }
         if self.unordered.len() > MAX_UNORDERED_PATHS {
             return Some(format!(
-                "property `{}` declares {} lists of unordered members, more than {MAX_UNORDERED_PATHS}",
-                self.name,
+                "property `{name}` declares {} lists of unordered members, more than {MAX_UNORDERED_PATHS}",
                 self.unordered.len()
             ));
         }
         for (at, path) in self.unordered.iter().enumerate() {
             if path.len() > MAX_UNORDERED_PATHS || path.iter().any(String::is_empty) {
                 return Some(format!(
-                    "property `{}` declares unordered members at a path naming an empty field \
-                     or more than {MAX_UNORDERED_PATHS} fields",
-                    self.name
+                    "property `{name}` declares unordered members at a path naming an empty field \
+                     or more than {MAX_UNORDERED_PATHS} fields"
                 ));
             }
             if self.unordered[..at].contains(path) {
+                let dotted = path.iter().enumerate().flat_map(|(at, field)| {
+                    let dot = if at == 0 { "" } else { "." };
+                    [dot, field.as_str()]
+                });
                 return Some(format!(
-                    "property `{}` declares unordered members at `{}` twice",
-                    self.name,
-                    path.join(".")
+                    "property `{name}` declares unordered members at `{}` twice",
+                    quoted_parts(dotted)
                 ));
             }
         }
@@ -697,10 +702,15 @@ impl LabelSchema {
     /// Declare the labels this type implies. Order and repeats do not
     /// matter: the list is kept sorted and without duplicates, so equal
     /// declarations encode to equal bytes.
-    pub fn set_implies(&mut self, mut labels: Vec<String>) {
+    pub fn set_implies(&mut self, labels: Vec<String>) {
+        self.replace_implies(labels);
+    }
+
+    /// [`Self::set_implies`], giving back the list it replaces.
+    pub fn replace_implies(&mut self, mut labels: Vec<String>) -> Vec<String> {
         labels.sort_unstable();
         labels.dedup();
-        self.implies = labels;
+        core::mem::replace(&mut self.implies, labels)
     }
 
     /// The type facts published but not yet in force, if any.
@@ -745,24 +755,25 @@ impl LabelSchema {
     /// it: those in force, and those only its candidate adds, sorted by name.
     /// What the type's reverse implication records hold.
     pub fn implications(&self) -> BTreeMap<&str, ImplicationState> {
-        let mut implications: BTreeMap<&str, ImplicationState> = BTreeMap::new();
-        if let Some(candidate) = &self.candidate {
-            let state = ImplicationState::Candidate(candidate.operation);
-            for label in candidate.implies.iter().flatten() {
-                implications.insert(label, state);
-            }
+        self.declared_implications().states()
+    }
+
+    /// The lists [`Self::implications`] is made of, as declared.
+    pub fn declared_implications(&self) -> DeclaredImplications<'_> {
+        DeclaredImplications {
+            in_force: &self.implies,
+            candidate: self
+                .candidate
+                .as_ref()
+                .and_then(|c| Some((c.operation, c.implies.as_deref()?))),
         }
-        // One in force stays so whatever the candidate declares.
-        for label in &self.implies {
-            implications.insert(label, ImplicationState::Active);
-        }
-        implications
     }
 
     /// This definition as it would be with its candidate in force: what a
     /// write must also satisfy while the candidate is proved. `None` without
     /// a candidate.
     pub fn candidate_schema(&self) -> Option<Self> {
+        self.candidate.as_ref()?;
         let mut schema = self.clone();
         schema.activate_candidate().then_some(schema)
     }
@@ -833,6 +844,56 @@ impl LabelSchema {
         }
     }
 
+    /// Whether `declaration` states what this definition is declared as
+    /// already: the same facts, those of the candidate while one is
+    /// published. A declaration states neither the placement, which the
+    /// catalog assigns, nor the revision, nor constraints, which are declared
+    /// apart; one that carries constraints states something else.
+    pub fn is_declared_by(&self, declaration: &LabelSchema) -> bool {
+        let Self {
+            name,
+            properties,
+            mode,
+            placement: _,
+            shard_keys: _,
+            schema_revision: _,
+            temporal,
+            primary_key,
+            storage_layout,
+            keyed_by_row_id,
+            constraints,
+            candidate,
+            kind,
+            implies,
+            history_layout,
+        } = declaration;
+        let declared_implies = self
+            .candidate
+            .as_ref()
+            .and_then(|c| c.implies.as_ref())
+            .unwrap_or(&self.implies);
+        constraints.is_empty()
+            && candidate.is_none()
+            && *name == self.name
+            && (properties, *mode) == self.declared_facts()
+            && implies == declared_implies
+            && *kind == self.kind
+            && *temporal == self.temporal
+            && *primary_key == self.primary_key
+            && *storage_layout == self.storage_layout
+            && *keyed_by_row_id == self.keyed_by_row_id
+            && *history_layout == self.history_layout
+    }
+
+    /// Take over from `earlier`, the definition this one replaces, what a
+    /// declaration does not state: its placement and its constraints.
+    /// Nothing is copied; `earlier` is left without them.
+    pub fn succeed(&mut self, earlier: &mut LabelSchema) {
+        core::mem::swap(&mut self.placement, &mut earlier.placement);
+        core::mem::swap(&mut self.shard_keys, &mut earlier.shard_keys);
+        core::mem::swap(&mut self.constraints, &mut earlier.constraints);
+    }
+
     /// The constraints on this label's nodes, in creation order.
     pub fn constraints(&self) -> &[NodeConstraint] {
         &self.constraints
@@ -852,6 +913,22 @@ impl LabelSchema {
     /// changes what a write must satisfy.
     pub fn add_constraint(&mut self, constraint: NodeConstraint) {
         self.constraints.push(constraint);
+    }
+
+    /// [`Self::add_constraint`], with `charge` paying for the place it takes
+    /// before that is allocated; what the constraint itself holds is the
+    /// caller's to pay for.
+    ///
+    /// # Errors
+    ///
+    /// [`BudgetStop::Memory`](crate::budget::BudgetStop::Memory); the
+    /// definition is as it was.
+    pub fn add_constraint_within(
+        &mut self,
+        constraint: NodeConstraint,
+        charge: &mut crate::budget::MemoryCharge<'_>,
+    ) -> Result<(), crate::budget::BudgetStop> {
+        crate::budget::push_charged(&mut self.constraints, constraint, charge)
     }
 
     /// Remove the constraint named `name`, returning it.
@@ -982,6 +1059,13 @@ impl LabelSchema {
         rmp_serde::to_vec(self)
     }
 
+    /// The length [`Self::to_msgpack`] encodes to, without encoding.
+    pub fn encoded_len(&self) -> Result<usize, rmp_serde::encode::Error> {
+        let mut told = crate::graph::doc_delta::EncodedLen(0);
+        rmp_serde::encode::write(&mut told, self)?;
+        Ok(told.0)
+    }
+
     /// Deserialize from MessagePack.
     pub fn from_msgpack(data: &[u8]) -> Result<Self, rmp_serde::decode::Error> {
         #[cfg(feature = "count-decodes")]
@@ -990,7 +1074,8 @@ impl LabelSchema {
     }
 
     /// The most memory [`Self::from_msgpack`] allocates for `data`, known
-    /// from its length alone, so it can be paid for before the decoding.
+    /// from its length alone, so it can be paid for before the decoding. What
+    /// the definition holds of it afterwards is [`Self::held_bytes`].
     pub fn decode_bound(data: &[u8]) -> usize {
         // A constraint takes seventeen bytes at least: a header, an empty
         // name, an empty list, the names of its kind and of its state, and no
@@ -1058,6 +1143,21 @@ impl LabelSchema {
         })
     }
 
+    /// How the rows of the label defined in `data` are kept, as
+    /// [`Self::from_msgpack`] would give it: every other field is skipped
+    /// unread, and nothing is allocated.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are not an encoded definition.
+    pub fn row_facts_from_msgpack(data: &[u8]) -> Result<RowFacts, rmp_serde::decode::Error> {
+        let view: RowFactsView = rmp_serde::from_slice(data)?;
+        Ok(RowFacts {
+            temporal: view.temporal,
+            columnar: view.storage_layout == StorageLayout::Columnar,
+        })
+    }
+
     /// An upper bound of the heap bytes
     /// [`Self::implication_facts_from_msgpack`] or
     /// [`Self::implication_outcomes_from_msgpack`] takes for the definition
@@ -1102,6 +1202,45 @@ pub struct ImplicationFacts {
     pub implies: Vec<String>,
 }
 
+/// The labels a definition implies, in force and as its candidate declares
+/// them, lent by whatever holds the definition. None by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeclaredImplications<'a> {
+    in_force: &'a [String],
+    /// The operation proving the candidate and the list it declares; `None`
+    /// also for a candidate that leaves the one in force.
+    candidate: Option<(GenerationId, &'a [String])>,
+}
+
+impl<'a> DeclaredImplications<'a> {
+    /// How many names both lists hold: no fewer than [`Self::states`] gives.
+    pub fn names(&self) -> usize {
+        self.in_force.len() + self.candidate.map_or(0, |(_, implies)| implies.len())
+    }
+
+    /// The labels of both lists; one that is in both comes twice.
+    pub fn labels(&self) -> impl Iterator<Item = &'a str> {
+        let candidate = self.candidate.map_or(&[][..], |(_, implies)| implies);
+        self.in_force.iter().chain(candidate).map(String::as_str)
+    }
+
+    /// Every label implied under some outcome, sorted by name.
+    pub fn states(&self) -> BTreeMap<&'a str, ImplicationState> {
+        let mut implications: BTreeMap<&str, ImplicationState> = BTreeMap::new();
+        if let Some((operation, implies)) = self.candidate {
+            let state = ImplicationState::Candidate(operation);
+            for label in implies {
+                implications.insert(label, state);
+            }
+        }
+        // One in force stays so whatever the candidate declares.
+        for label in self.in_force {
+            implications.insert(label, ImplicationState::Active);
+        }
+        implications
+    }
+}
+
 /// The labels a definition implies under each outcome of its candidate, as
 /// [`LabelSchema::implication_outcomes_from_msgpack`] reads them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1117,6 +1256,18 @@ impl ImplicationOutcomes {
     #[must_use]
     pub fn has_candidate(&self) -> bool {
         self.candidate.is_some()
+    }
+
+    /// The lists as declared, as [`LabelSchema::declared_implications`] of
+    /// the whole definition gives them.
+    pub fn declared(&self) -> DeclaredImplications<'_> {
+        DeclaredImplications {
+            in_force: &self.in_force,
+            candidate: self
+                .candidate
+                .as_ref()
+                .and_then(|(operation, implies)| Some((*operation, implies.as_deref()?))),
+        }
     }
 
     /// Every label implied under some outcome with when it is: `None` for
@@ -1175,6 +1326,51 @@ struct ImplicationView {
     kind: LabelKind,
     #[serde(default)]
     implies: Vec<String>,
+    #[serde(rename = "history_layout", default)]
+    _history_layout: serde::de::IgnoredAny,
+}
+
+/// How the rows of a label are kept, as
+/// [`LabelSchema::row_facts_from_msgpack`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowFacts {
+    /// A node keeps one row per version ([`LabelSchema::temporal`]).
+    pub temporal: bool,
+    /// The rows live in the label's own table
+    /// ([`LabelSchema::is_columnar`]).
+    pub columnar: bool,
+}
+
+/// [`LabelSchema`] as encoded, every field but those of [`RowFacts`] skipped.
+#[derive(Deserialize)]
+struct RowFactsView {
+    #[serde(rename = "name")]
+    _name: serde::de::IgnoredAny,
+    #[serde(rename = "properties")]
+    _properties: serde::de::IgnoredAny,
+    #[serde(rename = "mode")]
+    _mode: serde::de::IgnoredAny,
+    #[serde(rename = "placement")]
+    _placement: serde::de::IgnoredAny,
+    #[serde(rename = "shard_keys")]
+    _shard_keys: serde::de::IgnoredAny,
+    #[serde(rename = "schema_revision")]
+    _schema_revision: serde::de::IgnoredAny,
+    temporal: bool,
+    #[serde(rename = "primary_key", default)]
+    _primary_key: serde::de::IgnoredAny,
+    #[serde(default)]
+    storage_layout: StorageLayout,
+    #[serde(rename = "keyed_by_row_id", default)]
+    _keyed_by_row_id: serde::de::IgnoredAny,
+    #[serde(rename = "constraints", default)]
+    _constraints: serde::de::IgnoredAny,
+    #[serde(rename = "candidate", default)]
+    _candidate: serde::de::IgnoredAny,
+    #[serde(rename = "kind", default)]
+    _kind: serde::de::IgnoredAny,
+    #[serde(rename = "implies", default)]
+    _implies: serde::de::IgnoredAny,
     #[serde(rename = "history_layout", default)]
     _history_layout: serde::de::IgnoredAny,
 }
@@ -1500,7 +1696,13 @@ impl EdgeTypeSchema {
     /// its `valid_from` or `valid_to` with a type other than TIMESTAMP or
     /// INT, whichever property identifies its instances.
     pub fn resolve_identity(&mut self, declared: Option<&str>) -> Result<(), String> {
-        self.discriminator = self.identity(declared)?;
+        let identity = self
+            .identity(declared)?
+            .map(|(column, value_type)| EdgeDiscriminator {
+                column: column.to_string(),
+                value_type: value_type.clone(),
+            });
+        self.discriminator = identity;
         Ok(())
     }
 
@@ -1515,7 +1717,7 @@ impl EdgeTypeSchema {
     /// more, as [`Self::resolve_identity`] reports it; or the discriminator
     /// is declared with another type than the one it was resolved to.
     pub fn check_identity(&self) -> Result<(), String> {
-        let name = &self.name;
+        let name = quoted(&self.name);
         let Some(resolved) = &self.discriminator else {
             if self.temporal {
                 return Err(format!(
@@ -1526,20 +1728,26 @@ impl EdgeTypeSchema {
         };
         // The start may be left undeclared or nullable: the shorthand.
         let declared = (!self.is_start_identified()).then_some(resolved.column.as_str());
-        if self.identity(declared)?.as_ref() != Some(resolved) {
+        if self.identity(declared)? != Some((resolved.column.as_str(), &resolved.value_type)) {
             return Err(format!(
                 "edge type '{name}' is identified by '{}' of type {}, to which its properties now \
                  give another type",
-                resolved.column, resolved.value_type
+                quoted(&resolved.column),
+                resolved.value_type
             ));
         }
         Ok(())
     }
 
-    /// The identity the declared properties give when `declared` is named,
-    /// by the rules of [`Self::resolve_identity`].
-    fn identity(&self, declared: Option<&str>) -> Result<Option<EdgeDiscriminator>, String> {
-        let name = &self.name;
+    /// The property and its type that identify an instance by the declared
+    /// properties when `declared` is named, by the rules of
+    /// [`Self::resolve_identity`]. Lent: a check compares them only.
+    fn identity<'s>(
+        &'s self,
+        declared: Option<&'s str>,
+    ) -> Result<Option<(&'s str, &'s PropertyType)>, String> {
+        static UNDECLARED_START: PropertyType = PropertyType::Timestamp;
+        let name = quoted(&self.name);
         if self.temporal {
             // A bound is a TIMESTAMP or an INT of Unix microseconds, the unit
             // both time axes share; as a start the two encode to one key.
@@ -1560,14 +1768,15 @@ impl EdgeTypeSchema {
         }
         Ok(match declared {
             Some(column) => {
+                let shown = quoted(column);
                 let Some(def) = self.properties.get(column) else {
                     return Err(format!(
-                        "edge type '{name}' is discriminated by '{column}', which it does not declare"
+                        "edge type '{name}' is discriminated by '{shown}', which it does not declare"
                     ));
                 };
                 if !def.not_null {
                     return Err(format!(
-                        "the discriminator '{column}' of edge type '{name}' must be NOT NULL"
+                        "the discriminator '{shown}' of edge type '{name}' must be NOT NULL"
                     ));
                 }
                 if !matches!(
@@ -1581,24 +1790,19 @@ impl EdgeTypeSchema {
                         | PropertyType::Blob
                 ) {
                     return Err(format!(
-                        "the discriminator '{column}' of edge type '{name}' is {}; an instance \
+                        "the discriminator '{shown}' of edge type '{name}' is {}; an instance \
                          is identified by an INT, FLOAT, BOOL, TIMESTAMP, STRING, BINARY or \
                          BLOB value",
                         def.property_type
                     ));
                 }
-                Some(EdgeDiscriminator {
-                    column: column.to_string(),
-                    value_type: def.property_type.clone(),
-                })
+                Some((column, &def.property_type))
             }
-            None if self.temporal => Some(EdgeDiscriminator {
-                column: VALID_FROM.to_string(),
-                value_type: self
-                    .properties
-                    .get(VALID_FROM)
-                    .map_or(PropertyType::Timestamp, |def| def.property_type.clone()),
-            }),
+            None if self.temporal => {
+                let start = self.properties.get(VALID_FROM);
+                let value_type = start.map_or(&UNDECLARED_START, |def| &def.property_type);
+                Some((VALID_FROM, value_type))
+            }
             None => None,
         })
     }
@@ -1642,10 +1846,106 @@ impl EdgeTypeSchema {
         rmp_serde::from_slice(data)
     }
 
+    /// How instances of one endpoint pair are told apart, read from the
+    /// definition [`Self::to_msgpack`] encoded as `data` without decoding the
+    /// rest of it. Nothing is allocated: the property's name is lent by `data`.
+    ///
+    /// # Errors
+    ///
+    /// `data` encodes no definition, or one identified by a property of a type
+    /// that [`Self::resolve_identity`] refuses.
+    pub fn identity_from_msgpack(
+        data: &[u8],
+    ) -> Result<EdgeTypeIdentity<'_>, rmp_serde::decode::Error> {
+        let view: EdgeIdentityView<'_> = rmp_serde::from_slice(data)?;
+        Ok(EdgeTypeIdentity {
+            temporal: view.temporal,
+            discriminator: view
+                .discriminator
+                .map(|told_by| (told_by.column, told_by.value_type.into())),
+        })
+    }
+
     /// The most memory [`Self::from_msgpack`] allocates for `data`, known
     /// from its length alone, so it can be paid for before the decoding.
     pub fn decode_bound(data: &[u8]) -> usize {
         data.len() * DECODED_PER_BYTE + PROPERTY_NODE
+    }
+}
+
+/// How the instances of an edge type are told apart, as
+/// [`EdgeTypeSchema::identity_from_msgpack`] reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EdgeTypeIdentity<'a> {
+    /// Whether the type is temporal ([`EdgeTypeSchema::temporal`]).
+    pub temporal: bool,
+    /// The property that tells the instances of a pair apart and its type
+    /// ([`EdgeTypeSchema::discriminator`]). A type that can identify an
+    /// instance holds no memory of its own.
+    pub discriminator: Option<(&'a str, PropertyType)>,
+}
+
+impl EdgeTypeIdentity<'_> {
+    /// [`EdgeTypeSchema::is_start_identified`] of the definition.
+    pub fn is_start_identified(&self) -> bool {
+        self.temporal
+            && self
+                .discriminator
+                .as_ref()
+                .is_some_and(|(column, _)| *column == VALID_FROM)
+    }
+}
+
+/// [`EdgeTypeSchema`] as encoded, every field but those of
+/// [`EdgeTypeIdentity`] skipped.
+#[derive(Deserialize)]
+struct EdgeIdentityView<'a> {
+    #[serde(rename = "name")]
+    _name: serde::de::IgnoredAny,
+    #[serde(rename = "properties")]
+    _properties: serde::de::IgnoredAny,
+    temporal: bool,
+    #[serde(borrow)]
+    discriminator: Option<DiscriminatorView<'a>>,
+    #[serde(rename = "cardinality")]
+    _cardinality: serde::de::IgnoredAny,
+    #[serde(rename = "placement")]
+    _placement: serde::de::IgnoredAny,
+    #[serde(rename = "schema_revision")]
+    _schema_revision: serde::de::IgnoredAny,
+}
+
+/// [`EdgeDiscriminator`] as encoded, its name lent.
+#[derive(Deserialize)]
+struct DiscriminatorView<'a> {
+    column: &'a str,
+    value_type: IdentifyingType,
+}
+
+/// The variants of [`PropertyType`] whose values identify an instance, as
+/// [`EdgeTypeSchema::resolve_identity`] admits them.
+#[derive(Deserialize)]
+enum IdentifyingType {
+    String,
+    Int,
+    Float,
+    Bool,
+    Timestamp,
+    Blob,
+    Binary,
+}
+
+impl From<IdentifyingType> for PropertyType {
+    fn from(identifying: IdentifyingType) -> Self {
+        match identifying {
+            IdentifyingType::String => Self::String,
+            IdentifyingType::Int => Self::Int,
+            IdentifyingType::Float => Self::Float,
+            IdentifyingType::Bool => Self::Bool,
+            IdentifyingType::Timestamp => Self::Timestamp,
+            IdentifyingType::Blob => Self::Blob,
+            IdentifyingType::Binary => Self::Binary,
+        }
     }
 }
 

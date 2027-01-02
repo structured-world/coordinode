@@ -125,16 +125,7 @@ impl TermCounts {
     /// What the table of `terms` terms takes besides their text, grown to
     /// them one at a time.
     pub(crate) fn table_bytes(terms: usize) -> u64 {
-        if terms == 0 {
-            return 0;
-        }
-        // The map keeps an eighth of its slots, a power of two and at least
-        // these few, free; a slot is an entry and a byte of its hash, and a
-        // group of those bytes follows the last.
-        const FEWEST_SLOTS: usize = 16;
-        const GROUP: usize = 16;
-        let slots = (terms * 8 / 7 + 1).next_power_of_two().max(FEWEST_SLOTS);
-        (slots * (core::mem::size_of::<(String, u64)>() + 1) + GROUP) as u64
+        map_bytes::<(String, u64)>(terms)
     }
 
     /// Count `n` fewer documents holding `term`, all of them counted before.
@@ -184,6 +175,21 @@ impl TermCounts {
             fold(Arc::make_mut(&mut self.base), changed);
         }
     }
+}
+
+/// What the table of a map of `entries` entries of `E` takes, grown to them
+/// one at a time.
+pub(super) fn map_bytes<E>(entries: usize) -> u64 {
+    if entries == 0 {
+        return 0;
+    }
+    // The map keeps an eighth of its slots, a power of two and at least
+    // these few, free; a slot is an entry and a byte of its hash, and a
+    // group of those bytes follows the last.
+    const FEWEST_SLOTS: usize = 16;
+    const GROUP: usize = 16;
+    let slots = (entries * 8 / 7 + 1).next_power_of_two().max(FEWEST_SLOTS);
+    (slots * (core::mem::size_of::<E>() + 1) + GROUP) as u64
 }
 
 /// Bring `base` to the counts of `changed`.

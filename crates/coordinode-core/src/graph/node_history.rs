@@ -23,8 +23,11 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::doc_delta::EncodedLen;
 use super::edge::{decode_valid_from_sortable, encode_valid_from_sortable};
-use super::node::{NodeId, NodeRecord, PropertyValue, VersionBounds};
+use super::node::{
+    DECODED_ENTRY, NodeId, NodeRecord, PropertyValue, VersionBounds, skip_property_value,
+};
 use crate::schema::label_id::LabelId;
 
 /// How the history of a temporal label is laid out
@@ -185,7 +188,25 @@ fn take_array<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], BlockError> 
         .map_err(|_| BlockError::Malformed("cut short"))
 }
 
+/// The least bytes an entry takes encoded: its valid start and its flags.
+const LEAST_ENTRY: usize = 9;
+
+/// How many entries a block encoded in `bytes` lists: as many as its header
+/// says, and never more than its bytes could hold.
+fn listed_entries(bytes: &[u8]) -> usize {
+    let Some((&[_, high, low], entries)) = bytes.split_first_chunk::<BLOCK_HEADER>() else {
+        return 0;
+    };
+    usize::from(u16::from_be_bytes([high, low])).min(entries.len() / LEAST_ENTRY)
+}
+
 impl<'a> HistoryBlock<'a> {
+    /// The bytes [`Self::decode`] of `bytes` allocates, for as long as the
+    /// block is held: the list of its entries.
+    pub fn decode_takes(bytes: &[u8]) -> usize {
+        listed_entries(bytes) * core::mem::size_of::<RawEntry<'_>>()
+    }
+
     /// The block encoded in `bytes`.
     ///
     /// # Errors
@@ -200,7 +221,7 @@ impl<'a> HistoryBlock<'a> {
             return Err(BlockError::Malformed("unknown version"));
         }
         let count = u16::from_be_bytes(take_array::<2>(&mut rest)?);
-        let mut entries = Vec::with_capacity(usize::from(count));
+        let mut entries = Vec::with_capacity(listed_entries(bytes));
         for index in 0..count {
             let valid_from = decode_valid_from_sortable(take_array::<8>(&mut rest)?);
             let [flags] = take_array::<1>(&mut rest)?;
@@ -334,25 +355,7 @@ impl<'a> HistoryBlock<'a> {
         if matches!(target.kind, EntryKind::Removed) {
             return Ok(EntryState::Removed);
         }
-        // The deltas from the anchor up to `entry`, newest first.
-        let mut chain: smallvec::SmallVec<[u16; 16]> = smallvec::SmallVec::new();
-        let mut at = entry;
-        let anchor = loop {
-            let raw = self.entry(at)?;
-            match raw.kind {
-                EntryKind::Anchor => break raw,
-                EntryKind::Removed => {
-                    return Err(BlockError::Malformed("a delta's base is removed"));
-                }
-                EntryKind::Delta { base } => {
-                    if chain.len() >= usize::from(limits.max_chain) {
-                        return Err(BlockError::ChainTooLong);
-                    }
-                    chain.push(at);
-                    at = base;
-                }
-            }
-        };
+        let (anchor, chain) = self.chain(entry, limits)?;
         let mut record = NodeRecord::from_msgpack(anchor.payload)
             .map_err(|e| BlockError::Record(e.to_string()))?;
         for at in chain.iter().rev() {
@@ -364,30 +367,88 @@ impl<'a> HistoryBlock<'a> {
             record,
         })
     }
+
+    /// An upper bound of the heap bytes [`Self::state`] takes, read from
+    /// markers and lengths alone: what a reader holding to a memory budget
+    /// reserves before it. Nothing for a removal.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::state`].
+    pub fn state_bound(&self, entry: u16, limits: BlockLimits) -> Result<usize, BlockError> {
+        if matches!(self.entry(entry)?.kind, EntryKind::Removed) {
+            return Ok(0);
+        }
+        let (anchor, chain) = self.chain(entry, limits)?;
+        let mut bound = NodeRecord::decode_bound(anchor.payload)
+            .map_err(|e| BlockError::Record(e.to_string()))?;
+        for at in &chain {
+            bound += RecordDelta::decode_bound(self.entry(*at)?.payload)?;
+        }
+        Ok(bound)
+    }
+
+    /// The whole state `entry` is reconstructed from, and the deltas from it
+    /// up to `entry`, newest first.
+    fn chain(
+        &self,
+        entry: u16,
+        limits: BlockLimits,
+    ) -> Result<(&RawEntry<'a>, smallvec::SmallVec<[u16; 16]>), BlockError> {
+        let mut chain = smallvec::SmallVec::new();
+        let mut at = entry;
+        loop {
+            let raw = self.entry(at)?;
+            match raw.kind {
+                EntryKind::Anchor => return Ok((raw, chain)),
+                EntryKind::Removed => {
+                    return Err(BlockError::Malformed("a delta's base is removed"));
+                }
+                EntryKind::Delta { base } => {
+                    if chain.len() >= usize::from(limits.max_chain) {
+                        return Err(BlockError::ChainTooLong);
+                    }
+                    chain.push(at);
+                    at = base;
+                }
+            }
+        }
+    }
 }
 
-/// One entry being built, its payload already encoded.
-#[derive(Debug, Clone)]
-struct PendingEntry {
+/// What an entry being built stores, encoded only into the block.
+#[derive(Debug)]
+enum Payload<'r> {
+    Nothing,
+    Whole(&'r NodeRecord),
+    Change(RecordChange<'r>),
+}
+
+/// One entry being built.
+#[derive(Debug)]
+struct PendingEntry<'r> {
     valid_from: i64,
     commit: Option<u64>,
     kind: EntryKind,
     bounds: VersionBounds,
-    payload: Vec<u8>,
+    payload: Payload<'r>,
+    /// How many bytes `payload` takes encoded.
+    len: usize,
 }
 
-/// Builds a history block within [`BlockLimits`].
-#[derive(Debug, Clone)]
-pub struct BlockBuilder {
+/// Builds a history block within [`BlockLimits`] of states it borrows: they
+/// are encoded once, into the block itself ([`Self::encode`]).
+#[derive(Debug)]
+pub struct BlockBuilder<'r> {
     limits: BlockLimits,
-    entries: Vec<PendingEntry>,
+    entries: Vec<PendingEntry<'r>>,
     bytes: usize,
     /// The last whole state pushed, its entry and its chain length: what
     /// the next state is stored as a change from.
-    last: Option<(u16, usize, NodeRecord)>,
+    last: Option<(u16, usize, &'r NodeRecord)>,
 }
 
-impl BlockBuilder {
+impl<'r> BlockBuilder<'r> {
     /// An empty block built within `limits`.
     pub fn new(limits: BlockLimits) -> Self {
         Self {
@@ -428,9 +489,33 @@ impl BlockBuilder {
         Ok(index)
     }
 
-    fn push(&mut self, entry: PendingEntry) {
-        self.bytes += ENTRY_OVERHEAD + entry.payload.len();
+    fn push(&mut self, entry: PendingEntry<'r>) {
+        self.bytes += ENTRY_OVERHEAD + entry.len;
         self.entries.push(entry);
+    }
+
+    /// The most bytes [`Self::encode`] makes, and all it allocates for them.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The most bytes a push of `record`, or of a removal without one, and its
+    /// encoding take beside the block: its place among the entries, and lists
+    /// of its properties and of those of the state before it, by reference.
+    pub fn push_takes(&self, record: Option<&NodeRecord>) -> usize {
+        // The entries double too, from four at least.
+        const ENTRY: usize = 4 * core::mem::size_of::<PendingEntry<'_>>();
+        let Some(record) = record else {
+            return ENTRY;
+        };
+        // A list that doubles, its last growth beside the one it replaces,
+        // and the one its entries are sorted in to be encoded.
+        const EACH: usize = 4 * core::mem::size_of::<(&str, &PropertyValue)>();
+        let of = |record: &NodeRecord| {
+            record.props.len() + record.extra.as_ref().map_or(0, HashMap::len)
+        };
+        let before = self.last.as_ref().map_or(0, |(_, _, record)| of(record));
+        ENTRY + (of(record) + before) * EACH
     }
 
     /// Add `record` whole, asserted by `commit` (`None`: the block's own).
@@ -442,21 +527,33 @@ impl BlockBuilder {
         &mut self,
         valid_from: i64,
         commit: Option<u64>,
-        record: &NodeRecord,
+        record: &'r NodeRecord,
         bounds: VersionBounds,
     ) -> Result<(), BlockError> {
-        let payload = record
-            .to_msgpack()
+        let len = record
+            .encoded_len()
             .map_err(|e| BlockError::Record(e.to_string()))?;
-        let index = self.admit(payload.len())?;
+        self.push_whole(valid_from, commit, record, len, bounds)
+    }
+
+    fn push_whole(
+        &mut self,
+        valid_from: i64,
+        commit: Option<u64>,
+        record: &'r NodeRecord,
+        len: usize,
+        bounds: VersionBounds,
+    ) -> Result<(), BlockError> {
+        let index = self.admit(len)?;
         self.push(PendingEntry {
             valid_from,
             commit,
             kind: EntryKind::Anchor,
             bounds,
-            payload,
+            payload: Payload::Whole(record),
+            len,
         });
-        self.last = Some((index, 0, record.clone()));
+        self.last = Some((index, 0, record));
         Ok(())
     }
 
@@ -470,40 +567,32 @@ impl BlockBuilder {
         &mut self,
         valid_from: i64,
         commit: Option<u64>,
-        record: &NodeRecord,
+        record: &'r NodeRecord,
         bounds: VersionBounds,
     ) -> Result<(), BlockError> {
         let whole = record
-            .to_msgpack()
+            .encoded_len()
             .map_err(|e| BlockError::Record(e.to_string()))?;
-        if let Some((base, chain, base_record)) = &self.last
-            && *chain < usize::from(self.limits.max_chain)
+        if let Some((base, chain, base_record)) = self.last
+            && chain < usize::from(self.limits.max_chain)
         {
-            let delta = RecordDelta::between(base_record, record).encode()?;
-            if delta.len() < whole.len() {
-                let (base, chain) = (*base, *chain);
-                let index = self.admit(delta.len())?;
+            let change = RecordChange::between(base_record, record);
+            let len = change.encoded_len()?;
+            if len < whole {
+                let index = self.admit(len)?;
                 self.push(PendingEntry {
                     valid_from,
                     commit,
                     kind: EntryKind::Delta { base },
                     bounds,
-                    payload: delta,
+                    payload: Payload::Change(change),
+                    len,
                 });
-                self.last = Some((index, chain + 1, record.clone()));
+                self.last = Some((index, chain + 1, record));
                 return Ok(());
             }
         }
-        let index = self.admit(whole.len())?;
-        self.push(PendingEntry {
-            valid_from,
-            commit,
-            kind: EntryKind::Anchor,
-            bounds,
-            payload: whole,
-        });
-        self.last = Some((index, 0, record.clone()));
-        Ok(())
+        self.push_whole(valid_from, commit, record, whole, bounds)
     }
 
     /// Add an assertion removing the version at `valid_from`.
@@ -518,7 +607,8 @@ impl BlockBuilder {
             commit,
             kind: EntryKind::Removed,
             bounds: VersionBounds::default(),
-            payload: Vec::new(),
+            payload: Payload::Nothing,
+            len: 0,
         });
         Ok(())
     }
@@ -527,7 +617,8 @@ impl BlockBuilder {
     ///
     /// # Errors
     ///
-    /// [`BlockError::Full`] for more entries than a block can count.
+    /// [`BlockError::Full`] for more entries than a block can count, and
+    /// [`BlockError::Record`] for a state that does not encode.
     pub fn encode(&self) -> Result<Vec<u8>, BlockError> {
         let count = u16::try_from(self.entries.len()).map_err(|_| BlockError::Full)?;
         let mut out = Vec::with_capacity(self.bytes);
@@ -560,19 +651,39 @@ impl BlockBuilder {
             if let Some(end) = entry.bounds.valid_to {
                 out.extend_from_slice(&end.to_be_bytes());
             }
-            if !matches!(entry.kind, EntryKind::Removed) {
-                let len = u32::try_from(entry.payload.len()).map_err(|_| BlockError::Full)?;
-                out.extend_from_slice(&len.to_be_bytes());
-                out.extend_from_slice(&entry.payload);
+            if matches!(entry.payload, Payload::Nothing) {
+                continue;
             }
+            let len = u32::try_from(entry.len).map_err(|_| BlockError::Full)?;
+            out.extend_from_slice(&len.to_be_bytes());
+            let from = out.len();
+            match &entry.payload {
+                Payload::Nothing => Ok(()),
+                Payload::Whole(record) => rmp_serde::encode::write(&mut out, record),
+                Payload::Change(change) => rmp_serde::encode::write(&mut out, change),
+            }
+            .map_err(|e| BlockError::Record(e.to_string()))?;
+            debug_assert_eq!(out.len() - from, entry.len, "a state encodes as measured");
         }
         Ok(out)
     }
 }
 
-/// The change from one whole node state to another: what a delta entry
-/// stores. Applied to the first state it gives the second exactly.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+/// The change from one whole node state to another, borrowing both: what a
+/// delta entry stores, read back as a [`RecordDelta`], field for field.
+#[derive(Debug, Serialize)]
+struct RecordChange<'r> {
+    labels: Option<&'r [LabelId]>,
+    set: Vec<(u32, &'r PropertyValue)>,
+    removed: Vec<u32>,
+    extra_set: Vec<(&'r str, &'r PropertyValue)>,
+    extra_removed: Vec<&'r str>,
+    extra_none: bool,
+}
+
+/// The change from one whole node state to another, as a delta entry stored
+/// it. Applied to the first state it gives the second exactly.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 pub struct RecordDelta {
     /// The labels of the second state, when they differ.
     labels: Option<Vec<LabelId>>,
@@ -588,15 +699,15 @@ pub struct RecordDelta {
     extra_none: bool,
 }
 
-impl RecordDelta {
+impl<'r> RecordChange<'r> {
     /// The change from `from` to `to`.
-    pub fn between(from: &NodeRecord, to: &NodeRecord) -> Self {
-        let labels = (from.labels != to.labels).then(|| to.labels.clone());
-        let mut set: Vec<(u32, PropertyValue)> = to
+    fn between(from: &'r NodeRecord, to: &'r NodeRecord) -> Self {
+        let labels = (from.labels != to.labels).then_some(&to.labels[..]);
+        let mut set: Vec<(u32, &PropertyValue)> = to
             .props
             .iter()
             .filter(|(field, value)| from.props.get(field) != Some(value))
-            .map(|(field, value)| (*field, value.clone()))
+            .map(|(field, value)| (*field, value))
             .collect();
         set.sort_unstable_by_key(|(field, _)| *field);
         let mut removed: Vec<u32> = from
@@ -606,19 +717,19 @@ impl RecordDelta {
             .copied()
             .collect();
         removed.sort_unstable();
-        let empty = HashMap::new();
-        let from_extra = from.extra.as_ref().unwrap_or(&empty);
-        let to_extra = to.extra.as_ref().unwrap_or(&empty);
-        let mut extra_set: Vec<(String, PropertyValue)> = to_extra
-            .iter()
-            .filter(|(name, value)| from_extra.get(*name) != Some(value))
-            .map(|(name, value)| (name.clone(), value.clone()))
+        let (from_extra, to_extra) = (from.extra.as_ref(), to.extra.as_ref());
+        let mut extra_set: Vec<(&str, &PropertyValue)> = to_extra
+            .into_iter()
+            .flatten()
+            .filter(|(name, value)| from_extra.and_then(|held| held.get(*name)) != Some(value))
+            .map(|(name, value)| (name.as_str(), value))
             .collect();
-        extra_set.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let mut extra_removed: Vec<String> = from_extra
-            .keys()
-            .filter(|name| !to_extra.contains_key(*name))
-            .cloned()
+        extra_set.sort_unstable_by_key(|(name, _)| *name);
+        let mut extra_removed: Vec<&str> = from_extra
+            .into_iter()
+            .flat_map(HashMap::keys)
+            .filter(|name| to_extra.is_none_or(|held| !held.contains_key(*name)))
+            .map(String::as_str)
             .collect();
         extra_removed.sort_unstable();
         Self {
@@ -631,47 +742,68 @@ impl RecordDelta {
         }
     }
 
-    /// Whether the change changes nothing.
-    pub fn is_empty(&self) -> bool {
-        self.labels.is_none()
-            && self.set.is_empty()
-            && self.removed.is_empty()
-            && self.extra_set.is_empty()
-            && self.extra_removed.is_empty()
+    /// How many bytes the change takes encoded.
+    fn encoded_len(&self) -> Result<usize, BlockError> {
+        let mut told = EncodedLen(0);
+        rmp_serde::encode::write(&mut told, self).map_err(|e| BlockError::Record(e.to_string()))?;
+        Ok(told.0)
     }
+}
 
+impl RecordDelta {
     /// `record` with the change applied.
-    pub fn apply(&self, mut record: NodeRecord) -> NodeRecord {
-        if let Some(labels) = &self.labels {
-            record.labels.clone_from(labels);
+    pub fn apply(self, mut record: NodeRecord) -> NodeRecord {
+        if let Some(labels) = self.labels {
+            record.labels = labels;
         }
         for field in &self.removed {
-            record.props.remove(field);
+            record.remove(*field);
         }
-        for (field, value) in &self.set {
-            record.props.insert(*field, value.clone());
+        for (field, value) in self.set {
+            record.props.insert(field, value);
         }
         if self.extra_none {
             record.extra = None;
         } else {
             let extra = record.extra.get_or_insert_with(HashMap::new);
             for name in &self.extra_removed {
-                extra.remove(name);
+                super::node::remove_entry(extra, name);
             }
-            for (name, value) in &self.extra_set {
-                extra.insert(name.clone(), value.clone());
+            for (name, value) in self.extra_set {
+                extra.insert(name, value);
             }
         }
         record
     }
 
-    /// The change as a delta entry stores it.
+    /// An upper bound of the heap bytes decoding `bytes` and applying the
+    /// change take beside the record it is applied to.
     ///
     /// # Errors
     ///
-    /// [`BlockError::Record`] for a value that does not encode.
-    pub fn encode(&self) -> Result<Vec<u8>, BlockError> {
-        rmp_serde::to_vec(self).map_err(|e| BlockError::Record(e.to_string()))
+    /// As [`Self::decode`].
+    fn decode_bound(bytes: &[u8]) -> Result<usize, BlockError> {
+        /// Its lists by their place among its fields: those whose entries
+        /// join a map of the record.
+        const JOINING: [u32; 2] = [1, 3];
+        let malformed = |e: String| BlockError::Record(format!("a change: {e}"));
+        let mut rest = bytes;
+        let fields =
+            rmp::decode::read_array_len(&mut rest).map_err(|e| malformed(e.to_string()))?;
+        let mut bound = 0;
+        for field in 0..fields {
+            if JOINING.contains(&field) {
+                let entries = rmp::decode::read_array_len(&mut &*rest)
+                    .map_err(|e| malformed(e.to_string()))? as usize;
+                // Checked against the bytes left by the walk below, before
+                // the product is taken.
+                bound += skip_property_value(&mut rest).map_err(malformed)?;
+                bound += 2 * entries * DECODED_ENTRY;
+            } else {
+                bound += skip_property_value(&mut rest).map_err(malformed)?;
+            }
+        }
+        Ok(bound)
     }
 
     /// A change as a delta entry stored it.
@@ -1045,6 +1177,12 @@ pub struct NodeCopyHeader {
 }
 
 impl NodeCopyHeader {
+    /// Whether the copy holds the state valid at `at`.
+    #[must_use]
+    pub fn covers(&self, at: i64) -> bool {
+        self.from.is_none_or(|from| from <= at) && self.until.is_none_or(|until| at < until)
+    }
+
     /// Write the header as stored into `out`.
     fn write(&self, out: &mut Vec<u8>) {
         out.push(NODE_COPY_TAG);
@@ -1197,12 +1335,6 @@ impl NodeCopy {
             revision: header.revision,
             record: record.to_vec(),
         })
-    }
-
-    /// Whether the copy holds the state valid at `at`.
-    #[must_use]
-    pub fn covers(&self, at: i64) -> bool {
-        self.from.is_none_or(|from| from <= at) && self.until.is_none_or(|until| at < until)
     }
 }
 

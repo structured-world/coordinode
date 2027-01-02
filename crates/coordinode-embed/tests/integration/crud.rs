@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use coordinode_core::graph::types::Value;
-use coordinode_embed::Database;
+use coordinode_embed::{Database, DatabaseError};
 
 use super::vector_index_ddl::{after_writes, await_folded, over_writes};
 
@@ -28,6 +28,35 @@ fn create_single_node() {
         .execute_cypher("CREATE (n:User {name: 'Alice'}) RETURN n")
         .expect("create");
     assert_eq!(rows.len(), 1);
+}
+
+/// A property's expression is evaluated once: the value CREATE returns is the
+/// one it stored, also for an expression that answers differently every time.
+/// Evaluated again for the returned row, `randomUUID()` would name a token no
+/// node has.
+#[test]
+fn create_returns_the_value_it_stored() {
+    let mut db = open_db();
+    let created = db
+        .execute_cypher(
+            "CREATE (n:Item {token: randomUUID()}) RETURN id(n) AS id, n.token AS token",
+        )
+        .expect("create");
+    assert_eq!(created.len(), 1);
+    let id = created[0]["id"].as_int().expect("a node id");
+    assert!(
+        matches!(&created[0]["token"], Value::String(token) if !token.is_empty()),
+        "{:?}",
+        created[0]["token"]
+    );
+
+    let stored = db
+        .execute_cypher(&format!(
+            "MATCH (n:Item) WHERE id(n) = {id} RETURN n.token AS token"
+        ))
+        .expect("match");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0]["token"], created[0]["token"]);
 }
 
 #[test]
@@ -988,6 +1017,61 @@ fn document_path_set_preserves_sibling_keys() {
     assert_eq!(after[0].get("h"), Some(&Value::String("a".into())));
     assert_eq!(after[0].get("p"), Some(&Value::Int(443)));
     assert_eq!(after[0].get("t"), Some(&Value::Bool(true)));
+}
+
+/// A statement that changes a document below a property sees each earlier
+/// change of its transaction once, and the properties it does not name are
+/// whole in it and after the commit.
+/// Bug prevented: a scan reading only what the statement names loses the
+/// transaction's own pending changes, or applies one twice (the list would
+/// hold an item more), or leaves the unnamed properties out of what is stored.
+#[test]
+fn a_path_set_reads_its_transactions_own_changes_once() {
+    use coordinode_core::graph::types::Value;
+    let mut db = open_db();
+    db.execute_cypher("CREATE (:Doc {name: 'a', other: 'kept', config: {port: 80, tags: ['x']}})")
+        .expect("seed");
+
+    let tx = db.begin_transaction().expect("begin");
+    for change in [
+        "MATCH (n:Doc) SET doc_push(n.config.tags, 'y')",
+        "MATCH (n:Doc) SET n.config.port = 443",
+    ] {
+        db.execute_in_transaction(tx, change, None).expect(change);
+    }
+    let copied = db
+        .execute_in_transaction(
+            tx,
+            "MATCH (n:Doc) WHERE n.name = 'a' AND n.config.port = 443 \
+             SET n.config.copy = n.config.tags, n.config.count = size(n.config.tags) \
+             RETURN n.config.copy AS c, n.config.count AS count",
+            None,
+        )
+        .expect("a change reading the earlier ones");
+    assert_eq!(copied.len(), 1, "the changed port is filtered on");
+    let both = Value::Document(rmpv::Value::Array(vec!["x".into(), "y".into()]));
+    assert_eq!(copied[0].get("c"), Some(&both));
+    assert_eq!(copied[0].get("count"), Some(&Value::Int(2)));
+
+    let read = "MATCH (n:Doc) RETURN n.name AS name, n.other AS other, \
+                n.config.port AS port, n.config.tags AS tags, n.config.copy AS copy, \
+                n.config.count AS count";
+    let inside = db.execute_in_transaction(tx, read, None).expect(read);
+    db.commit_transaction(tx).expect("commit");
+    let after = db.execute_cypher(read).expect(read);
+    for (when, rows) in [("inside", inside), ("after", after)] {
+        assert_eq!(rows.len(), 1, "{when}");
+        for (column, value) in [
+            ("name", Value::String("a".into())),
+            ("other", Value::String("kept".into())),
+            ("port", Value::Int(443)),
+            ("tags", both.clone()),
+            ("copy", both.clone()),
+            ("count", Value::Int(2)),
+        ] {
+            assert_eq!(rows[0].get(column), Some(&value), "{when}: {column}");
+        }
+    }
 }
 
 /// Bare MERGE — no ON CREATE / ON MATCH — must not touch the existing
@@ -3252,6 +3336,10 @@ fn trigger_ddl_create_show_alter_drop_lifecycle() {
         Some(&Value::String("User".into()))
     );
     assert_eq!(
+        rows[0].get("events"),
+        Some(&Value::String("CREATE,UPDATE,DELETE".into()))
+    );
+    assert_eq!(
         rows[0].get("timing"),
         Some(&Value::String("AFTER_COMMIT".into()))
     );
@@ -3273,6 +3361,35 @@ fn trigger_ddl_create_show_alter_drop_lifecycle() {
         rows.is_empty(),
         "trigger removed from definitions; SHOW must return zero rows"
     );
+}
+
+/// `SHOW TRIGGERS` in a transaction lists the triggers as the transaction left
+/// them, and outside it as they were committed.
+#[test]
+fn show_triggers_sees_the_changes_of_its_own_transaction() {
+    let mut db = open_db();
+    db.execute_cypher("CREATE TRIGGER b ON :User CREATE AFTER COMMIT EXECUTE CREATE (:Log)")
+        .expect("a committed trigger");
+    let names = |rows: Vec<std::collections::BTreeMap<String, Value>>| -> Vec<Value> {
+        rows.iter().filter_map(|r| r.get("name").cloned()).collect()
+    };
+    let named = |name: &str| Value::String(name.into());
+
+    let tx = db.begin_transaction().expect("begin");
+    for name in ["a", "c"] {
+        let ddl = format!("CREATE TRIGGER {name} ON :User CREATE AFTER COMMIT EXECUTE CREATE (:L)");
+        db.execute_in_transaction(tx, &ddl, None).expect(&ddl);
+    }
+    let rows = db.execute_in_transaction(tx, "SHOW TRIGGERS", None);
+    let all = [named("a"), named("b"), named("c")];
+    assert_eq!(names(rows.expect("show")), all);
+    db.execute_in_transaction(tx, "DROP TRIGGER b", None)
+        .expect("drop");
+    let rows = db.execute_in_transaction(tx, "SHOW TRIGGERS", None);
+    assert_eq!(names(rows.expect("show")), [named("a"), named("c")]);
+
+    let rows = db.execute_cypher("SHOW TRIGGERS").expect("show");
+    assert_eq!(names(rows), [named("b")], "nothing is committed yet");
 }
 
 /// `CREATE TRIGGER` of a name that already exists must fail with a clear
@@ -3895,6 +4012,47 @@ fn a_correlated_case_key_is_evaluated_per_row() {
                 vec![Value::String("g/one".into()), Value::String("g/two".into())],
                 "indexed {indexed}: {query}"
             );
+        }
+    }
+}
+
+/// An EXISTS inside an expression answers as it does on its own, in RETURN,
+/// WITH and WHERE. Bug prevented: inside a CASE it was never asked, and a row
+/// that has a match counted as one without.
+#[test]
+fn an_exists_inside_a_case_is_asked_for_each_row() {
+    use coordinode_core::graph::types::Value;
+    let mut db = open_db();
+    db.execute_cypher(
+        "CREATE (:Owner {key: 'one'}), (:Owner {key: 'two'}), (:Fact {owner: 'one'})",
+    )
+    .unwrap();
+    let exists = "EXISTS { MATCH (f:Fact) WHERE f.owner = a.key }";
+    let case = format!("CASE WHEN {exists} THEN 1 ELSE 0 END");
+    for (key, found) in [("one", true), ("two", false)] {
+        let owner = format!("MATCH (a:Owner {{key: '{key}'}})");
+        let number = Value::Int(i64::from(found));
+        for (query, expected) in [
+            (
+                format!("{owner} RETURN {exists} AS v"),
+                vec![Value::Bool(found)],
+            ),
+            (format!("{owner} RETURN {case} AS v"), vec![number.clone()]),
+            (
+                format!("{owner} WITH a, {case} AS n RETURN n AS v"),
+                vec![number.clone()],
+            ),
+            (
+                format!("{owner} WHERE {case} > 0 RETURN a.key AS v"),
+                found
+                    .then(|| Value::String(key.into()))
+                    .into_iter()
+                    .collect(),
+            ),
+        ] {
+            let rows = db.execute_cypher(&query).unwrap();
+            let values: Vec<_> = rows.iter().filter_map(|r| r.get("v").cloned()).collect();
+            assert_eq!(values, expected, "{query}");
         }
     }
 }
@@ -5142,6 +5300,61 @@ fn trigger_before_commit_explicit_delete_edge_fires() {
         logs[0].get("b"),
         Some(Value::Map(_) | Value::Document(_))
     ));
+}
+
+/// A trigger is not handed properties that cannot be told: deleting an edge
+/// whose stored record does not decode, or holds a field no name is bound to,
+/// is an error, and the edge and the nodes stay as they were.
+/// Bug prevented: the trigger ran with those properties left out, as if the
+/// edge had never had them.
+#[test]
+fn trigger_before_commit_is_not_given_properties_that_cannot_be_read() {
+    use coordinode_core::graph::edge::encode_edge_props;
+    use coordinode_storage::engine::partition::Partition;
+
+    let unnamed = encode_edge_props(&[(0x00FF_FFF0, Value::Int(5))]).unwrap();
+    for (stored, told) in [(b"no record".to_vec(), "FOLLOWS"), (unnamed, "16777200")] {
+        let mut db = open_db();
+        for statement in [
+            "CREATE TRIGGER on_follow_delete ON [:FOLLOWS] DELETE BEFORE COMMIT \
+             EXECUTE CREATE (e:FollowDeletion {b: $before})",
+            "CREATE (a:User {id: 1})-[:FOLLOWS {weight: 5}]->(b:User {id: 2})",
+        ] {
+            db.execute_cypher(statement).unwrap();
+        }
+        let edges: Vec<Vec<u8>> = db
+            .engine()
+            .prefix_scan(Partition::EdgeProp, b"")
+            .unwrap()
+            .map(|guard| guard.key().unwrap().to_vec())
+            .collect();
+        let [edge] = edges.as_slice() else {
+            panic!("one record of the one edge: {edges:?}");
+        };
+        db.engine().put(Partition::EdgeProp, edge, &stored).unwrap();
+
+        // The edge is only met by the deletion of its node, so nothing but
+        // the trigger reads its properties.
+        let refused = db
+            .execute_cypher("MATCH (a:User {id: 1}) DETACH DELETE a")
+            .expect_err("properties that cannot be read");
+        assert!(refused.to_string().contains(told), "{refused}");
+        let count = |db: &mut Database, matched: &str| {
+            let rows = db
+                .execute_cypher(&format!("MATCH {matched} RETURN count(*) AS c"))
+                .unwrap();
+            rows[0]["c"].clone()
+        };
+        assert_eq!(count(&mut db, "(:User)"), Value::Int(2));
+        assert_eq!(count(&mut db, "(:FollowDeletion)"), Value::Int(0));
+        assert_eq!(
+            db.engine()
+                .get(Partition::EdgeProp, edge)
+                .unwrap()
+                .as_deref(),
+            Some(stored.as_slice())
+        );
+    }
 }
 
 /// Explicit DELETE on a temporal edge fires the DELETE trigger once per
@@ -6849,6 +7062,12 @@ fn set_nested_property_path_on_temporal_node_writes_new_version() {
         .iter()
         .find(|r| !matches!(r.get("valid_from"), Some(Value::Int(100))))
         .expect("new version row");
+    // The version is made of the whole one matched, not of what the
+    // statement names.
+    assert_eq!(
+        new_version.get("name"),
+        Some(&Value::String("Alice".into()))
+    );
     if let Some(Value::Document(rmpv::Value::Map(entries))) = new_version.get("config") {
         let host = entries.iter().find_map(|(k, v)| match (k, v) {
             (rmpv::Value::String(s), v) if s.as_str() == Some("host") => Some(v.clone()),
@@ -8591,4 +8810,83 @@ fn replacing_relationships_in_one_statement_keeps_every_row() {
         ],
         "every relationship after the commit"
     );
+}
+
+/// A statement gets a copy of a parameter at every place it names it, and is
+/// refused when the copies do not fit its memory, before it runs. Bug
+/// prevented: the copies were counted nowhere, so a statement held many times
+/// its limit. Named once, or with room for all, it answers.
+#[test]
+fn a_parameter_named_many_times_is_paid_for_at_each_place() {
+    use coordinode_core::budget::BudgetStop;
+    use coordinode_core::graph::types::Value;
+    const LIMIT: u64 = 8 << 20;
+    let mut db = open_db();
+    let mut answer = |places: usize, limit: u64| {
+        db.set_query_memory_limit(limit).expect("limit");
+        let text = Value::String("x".repeat(1 << 20));
+        let sizes = vec!["size($p)"; places].join(" + ");
+        db.execute_cypher_with_params(
+            &format!("RETURN {sizes} AS n"),
+            std::collections::HashMap::from([("p".to_string(), text)]),
+        )
+        .map(|rows| rows[0].get("n").cloned())
+    };
+    assert_eq!(
+        answer(1, LIMIT).expect("one copy"),
+        Some(Value::Int(1 << 20))
+    );
+    match answer(16, LIMIT) {
+        Err(DatabaseError::Budget(BudgetStop::Memory { limit, .. })) => assert_eq!(limit, LIMIT),
+        other => panic!("sixteen copies in room for eight: {other:?}"),
+    }
+    let all = answer(16, 64 << 20).expect("room for sixteen");
+    assert_eq!(all, Some(Value::Int(16 << 20)));
+}
+
+/// The body of a trigger gets a copy of the change at every place it names
+/// it, paid for by the statement that fired it: refused for want of room, the
+/// statement leaves nothing, its own node included.
+#[test]
+fn a_trigger_pays_for_the_change_at_each_place_it_names_it() {
+    use coordinode_core::budget::BudgetStop;
+    const LIMIT: u64 = 24 << 20;
+    let mut db = open_db();
+    let told = |places: usize| {
+        let named: Vec<String> = (0..places)
+            .map(|at| format!("p{at}: $after IS NULL"))
+            .collect();
+        named.join(", ")
+    };
+    for (label, places) in [("Once", 1), ("Often", 48)] {
+        db.execute_cypher(&format!(
+            "CREATE TRIGGER on_{label} ON :{label} CREATE BEFORE COMMIT \
+             EXECUTE CREATE (w:Seen{label} {{{}}})",
+            told(places)
+        ))
+        .expect("trigger");
+    }
+    let text = "x".repeat(1 << 20);
+    let mut create = |label: &str, limit: u64| {
+        db.set_query_memory_limit(limit).expect("limit");
+        let created = db.execute_cypher(&format!("CREATE (n:{label} {{text: '{text}'}})"));
+        let mut count = |label: &str| {
+            db.execute_cypher(&format!("MATCH (n:{label}) RETURN n"))
+                .expect("count")
+                .len()
+        };
+        (created, count(label), count(&format!("Seen{label}")))
+    };
+    let (created, nodes, seen) = create("Once", LIMIT);
+    created.expect("one copy");
+    assert_eq!((nodes, seen), (1, 1));
+    let (refused, nodes, seen) = create("Often", LIMIT);
+    match refused {
+        Err(DatabaseError::Budget(BudgetStop::Memory { limit, .. })) => assert_eq!(limit, LIMIT),
+        other => panic!("forty-eight copies in room for twenty-four: {other:?}"),
+    }
+    assert_eq!((nodes, seen), (0, 0));
+    let (created, nodes, seen) = create("Often", 256 << 20);
+    created.expect("room for all");
+    assert_eq!((nodes, seen), (1, 1));
 }

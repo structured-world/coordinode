@@ -30,3 +30,21 @@ fn which_values_carry_a_stamp() {
     assert!(!stamped(Partition::Adj, b"adj:1"), "folded records");
     assert!(!stamped(Partition::Counter, b"counter:1"), "folded records");
 }
+
+/// What a write stores is the payload with the stamp of its commit where the
+/// key carries one, and the payload alone elsewhere, for values a slice holds
+/// in itself and in a buffer, up to the length one becomes the other.
+#[test]
+fn a_write_stores_its_payload_with_its_stamp() {
+    const REVISION: u64 = 0x0102_0304_0506_0708;
+    for len in [0, 1, 11, 12, 13, 20, 21, 4096] {
+        let payload: Vec<u8> = (0..len).map(|at| at as u8).collect();
+        let written = |part, key: &[u8]| stored(part, key, &payload, REVISION).expect("in memory");
+        assert_eq!(
+            written(Partition::Node, b"node:1"),
+            stamp(&payload, REVISION)
+        );
+        assert_eq!(written(Partition::Node, &[0x00, 1]), payload, "reserved");
+        assert_eq!(written(Partition::Adj, b"adj:1"), payload, "folded");
+    }
+}

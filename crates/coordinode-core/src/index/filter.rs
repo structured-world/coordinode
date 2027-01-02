@@ -72,13 +72,17 @@ impl PartialFilter {
 /// The predicate as Cypher writes it, on node variable `n`.
 impl core::fmt::Display for PartialFilter {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use core::fmt::Write as _;
         match self {
             Self::PropertyEquals { property, value } => {
-                write!(
-                    f,
-                    "n.{property} = '{}'",
-                    value.replace('\\', "\\\\").replace('\'', "\\'")
-                )
+                write!(f, "n.{property} = '")?;
+                for c in value.chars() {
+                    if matches!(c, '\\' | '\'') {
+                        f.write_char('\\')?;
+                    }
+                    f.write_char(c)?;
+                }
+                f.write_char('\'')
             }
             Self::PropertyEqualsInt { property, value } => write!(f, "n.{property} = {value}"),
             Self::PropertyEqualsBool { property, value } => write!(f, "n.{property} = {value}"),

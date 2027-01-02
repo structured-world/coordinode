@@ -54,11 +54,7 @@ impl Database {
         wait: Duration,
     ) -> Result<Option<(CheckStatus, Option<CheckOutcome>)>, DatabaseError> {
         let outcome = self.index_builds.wait_check(operation, Some(wait))?;
-        let status = self
-            .index_builds
-            .checks()?
-            .into_iter()
-            .find(|status| status.generation == operation);
+        let status = self.index_builds.check_status(operation)?;
         Ok(status.map(|status| (status, outcome)))
     }
 

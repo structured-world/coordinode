@@ -78,7 +78,7 @@ pub struct SoughtCandidate<'r> {
     /// What stands at each of [`SoughtCondition::parts`], in their order;
     /// `None` for the relationship of a hop that crossed none.
     pub elements: &'r [Option<SoughtElement<'r>>],
-    /// The names of the property ids.
+    /// The names of the property ids of the elements, and maybe of others.
     pub fields: &'r FieldInterner,
     /// The names of the labels the nodes carry and what their types imply.
     pub labels: &'r LabelView,

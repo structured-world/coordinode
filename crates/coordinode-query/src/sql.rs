@@ -594,6 +594,7 @@ fn lower_update(
         input: Box::new(filtered),
         items,
         violation_mode: ViolationMode::Fail,
+        nodes: crate::plan::origin::NodeNames::default(),
     })
 }
 
@@ -623,6 +624,7 @@ fn lower_delete(delete: &sqlparser::ast::Delete) -> Result<LogicalOp, FrontendEr
         input: Box::new(filtered),
         variables: vec![var],
         detach: true,
+        nodes: crate::plan::origin::NodeNames::default(),
     })
 }
 
@@ -692,7 +694,8 @@ fn lower_projection(items: &[SelectItem], var: &str) -> Result<Vec<ProjectItem>,
                 out.push(ProjectItem {
                     alias: Some(var.to_string()),
                     expr: Expr::Variable(var.to_string()),
-                    group_key: None,
+                    kinds: None,
+                    slot: None,
                 });
             }
             SelectItem::UnnamedExpr(expr) => {
@@ -700,13 +703,15 @@ fn lower_projection(items: &[SelectItem], var: &str) -> Result<Vec<ProjectItem>,
                 out.push(ProjectItem {
                     alias,
                     expr: lower_expr(expr, var)?,
-                    group_key: None,
+                    kinds: None,
+                    slot: None,
                 });
             }
             SelectItem::ExprWithAlias { expr, alias } => out.push(ProjectItem {
                 alias: Some(alias.value.clone()),
                 expr: lower_expr(expr, var)?,
-                group_key: None,
+                kinds: None,
+                slot: None,
             }),
             SelectItem::QualifiedWildcard(..) => {
                 return Err(unsupported("qualified wildcard in SELECT"));

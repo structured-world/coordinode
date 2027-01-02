@@ -65,6 +65,11 @@ impl<'m, M: Meter> Tokens<'m, M> {
         }
     }
 
+    /// Tell the meter of one more part of a query whose words are added.
+    pub(super) fn part(&mut self) -> Result<(), M::Stop> {
+        self.meter.work(1)
+    }
+
     /// Add the tokens of `text` by the pipeline of `language`, as
     /// [`tokenize_text`] makes them.
     pub(super) fn add(&mut self, text: &str, language: &str) -> Result<(), M::Stop> {

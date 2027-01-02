@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use coordinode_core::graph::types::Value;
 
-use super::{Procedure, ProcedureMode, ProcedureSignature, ValueType};
+use super::{
+    Procedure, ProcedureMode, ProcedureSignature, ValueType, listed_rows_bytes, shown_value,
+    text_value,
+};
 use crate::executor::runner::{ExecutionContext, ExecutionError};
 
 /// Every built-in procedure.
@@ -53,18 +56,22 @@ impl Procedure for ListProcedures {
         let registry = ctx.procedures.ok_or_else(|| {
             ExecutionError::Unsupported("no procedure catalog is available here".into())
         })?;
-        Ok(registry
-            .iter()
-            .map(|p| {
-                let signature = p.signature();
-                vec![
-                    Value::String(signature.name.clone()),
-                    Value::String(signature.to_string()),
-                    Value::String(signature.description.clone()),
-                    Value::String(signature.mode.as_str().to_string()),
-                ]
-            })
-            .collect())
+        let count = registry.iter().count();
+        let mut paid = ctx
+            .budget
+            .reserve(listed_rows_bytes(count, self.signature.outputs.len()))?;
+        let mut rows = Vec::with_capacity(count);
+        for procedure in registry.iter() {
+            let signature = procedure.signature();
+            rows.push(vec![
+                text_value(&signature.name, &mut paid)?,
+                shown_value(signature, &mut paid)?,
+                text_value(&signature.description, &mut paid)?,
+                text_value(signature.mode.as_str(), &mut paid)?,
+            ]);
+        }
+        paid.keep_until_query_ends();
+        Ok(rows)
     }
 }
 
@@ -97,20 +104,26 @@ impl Procedure for ListFunctions {
 
     fn call(
         &self,
-        _ctx: &mut ExecutionContext<'_>,
+        ctx: &mut ExecutionContext<'_>,
         _args: Vec<Value>,
     ) -> Result<Vec<Vec<Value>>, ExecutionError> {
-        Ok(crate::function::catalog()
-            .into_iter()
-            .map(|f| {
-                vec![
-                    Value::String(f.name.to_string()),
-                    Value::String(f.signature()),
-                    Value::String(f.category.to_string()),
-                    Value::String(f.description.to_string()),
-                    Value::Bool(f.aggregating),
-                ]
-            })
-            .collect())
+        // Compiled in: its size does not depend on the data.
+        let functions = crate::function::catalog();
+        let mut paid = ctx.budget.reserve(listed_rows_bytes(
+            functions.len(),
+            self.signature.outputs.len(),
+        ))?;
+        let mut rows = Vec::with_capacity(functions.len());
+        for function in &functions {
+            rows.push(vec![
+                text_value(function.name, &mut paid)?,
+                shown_value(function.signature(), &mut paid)?,
+                text_value(function.category, &mut paid)?,
+                text_value(function.description, &mut paid)?,
+                Value::Bool(function.aggregating),
+            ]);
+        }
+        paid.keep_until_query_ends();
+        Ok(rows)
     }
 }

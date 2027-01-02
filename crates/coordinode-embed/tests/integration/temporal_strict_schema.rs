@@ -99,6 +99,94 @@ fn a_user_write_of_the_ingestion_timestamp_is_refused() {
     assert!(err.to_string().contains("__ingestion_ts__"), "{err}");
 }
 
+/// One SET of two properties on several temporal nodes opens one version of
+/// each, an item seeing what the one before it set; refused on one node,
+/// whatever others it had come to, or for want of memory, it opens none. The
+/// end of one variable's version is no conflict with a change of another's.
+#[test]
+fn a_set_of_several_temporal_nodes_opens_one_version_each_or_none() {
+    use coordinode_core::budget::BudgetStop;
+    use coordinode_embed::DatabaseError;
+    use coordinode_embed::db::StatementOptions;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = Database::open(dir.path()).expect("open");
+    db.execute_cypher(
+        "CREATE NODE TYPE Emp TEMPORAL WITH \
+         (name: STRING, age: INT, valid_from: INT, valid_to: INT)",
+    )
+    .expect("temporal label");
+    db.execute_cypher("ALTER LABEL Emp SET SCHEMA STRICT")
+        .expect("strict");
+    db.execute_cypher(
+        "CREATE (:Emp {name: 'a', age: 1, valid_from: 100}), \
+                (:Emp {name: 'b', age: 2, valid_from: 100}), \
+                (:Emp {name: 'c', age: 3, valid_from: 100})",
+    )
+    .expect("create");
+    let before = temporal_versions(&db, "Emp");
+    assert_eq!(before.len(), 3);
+
+    let refused = db
+        .execute_cypher(
+            "MATCH (n:Emp) SET n.name = n.name + '!', \
+             n.age = CASE WHEN n.name = 'c!' THEN 'old' ELSE 9 END",
+        )
+        .expect_err("a text is no age");
+    assert!(refused.to_string().contains("age"), "{refused}");
+    assert_eq!(temporal_versions(&db, "Emp"), before, "refused on one node");
+
+    let grow = "MATCH (n:Emp) SET n.age = n.age + 10, n.name = n.name + toString(n.age) + $pad";
+    let run = |pad: usize| {
+        let pad = Value::String("x".repeat(pad));
+        let bound = std::collections::HashMap::from([("pad".to_string(), pad)]);
+        let options = StatementOptions {
+            query_memory_limit: Some(1 << 20),
+            ..StatementOptions::default()
+        };
+        db.execute_cypher_shared_with(grow, Some(bound), None, &options)
+    };
+    let refused = run(1 << 20);
+    assert!(
+        matches!(
+            refused,
+            Err(DatabaseError::Budget(BudgetStop::Memory { .. }))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(temporal_versions(&db, "Emp"), before, "refused for memory");
+
+    run(0).expect("within the same limit");
+    let after = temporal_versions(&db, "Emp");
+    assert_eq!(after.len(), 6, "one new version of each: {after:?}");
+    for (name, age) in [("a11", 11), ("b12", 12), ("c13", 13)] {
+        assert_eq!(
+            after
+                .iter()
+                .filter(|v| v.get("name") == Some(&Value::String(name.into()))
+                    && v.get("age") == Some(&Value::Int(age)))
+                .count(),
+            1,
+            "{name}: {after:?}"
+        );
+    }
+
+    let end = now_us() + 60_000_000;
+    db.execute_cypher(&format!(
+        "MATCH (a:Emp {{name: 'a11'}}), (b:Emp {{name: 'b12'}}) \
+         SET a.age = 21, b.valid_to = {end}"
+    ))
+    .expect("each variable is changed in one way");
+    let last = temporal_versions(&db, "Emp");
+    assert_eq!(last.len(), 7, "a new version of the first alone: {last:?}");
+    assert!(
+        last.iter()
+            .any(|v| v.get("name") == Some(&Value::String("b12".into()))
+                && matches!(v.get("valid_to"),
+                    Some(Value::Int(to) | Value::Timestamp(to)) if *to == end)),
+        "{last:?}"
+    );
+}
+
 /// Inside an interactive transaction, a valid SET followed by a refused one
 /// leaves the transaction unable to commit, and neither the commit attempt
 /// nor a rollback leaves a new or partly closed version, also after a reopen.

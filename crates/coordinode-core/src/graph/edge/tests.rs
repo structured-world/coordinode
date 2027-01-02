@@ -55,37 +55,6 @@ fn edge_props_codec_dedups_last_wins() {
     );
 }
 
-/// The bound read from the lengths covers what the decoded properties hold,
-/// nested ones and an empty list included.
-#[test]
-fn the_decode_bound_covers_the_decoded_properties() {
-    let nested = Value::Map(
-        (0..20)
-            .map(|n| (format!("key {n}"), Value::Array(vec![Value::Int(n); 3])))
-            .collect(),
-    );
-    let values = [
-        Value::Null,
-        Value::String("x".repeat(70_000)),
-        Value::Binary(vec![7; 300]),
-        Value::Vector(vec![0.5; 100]),
-        Value::Array(vec![Value::Bool(true); 5_000]),
-        nested,
-    ];
-    let props: Vec<_> = (0..).zip(values).collect();
-    for props in [&props[..], &props[..1], &[]] {
-        let bytes = encode_edge_props(props).expect("encode");
-        let bound = edge_props_decode_bound(&bytes).expect("bound") as u64;
-        let decoded = decode_edge_props(&bytes).expect("decode");
-        let slots = decoded.capacity() * size_of::<(u32, Value)>();
-        let values = decoded
-            .iter()
-            .map(|(_, value)| value.held_bytes() - size_of::<Value>() as u64);
-        let held = slots as u64 + values.sum::<u64>();
-        assert!(bound >= held, "{bound} for {held}");
-    }
-}
-
 /// Each stored property is found under its id and decodes alone to its value,
 /// within its own bound.
 #[test]
@@ -166,48 +135,17 @@ fn encode_reverse_key() {
     assert!(key.starts_with(b"adj:FOLLOWS:in:"));
 }
 
+/// A key made in the caller's buffer goes after what stands there, and is the
+/// one made in a buffer of its own.
 #[test]
-fn write_forward_key_matches_encode() {
-    // write_ variant must produce identical bytes as encode_ variant
-    let mut buf = Vec::new();
-    write_adj_key_forward("KNOWS", NodeId::from_raw(7), &mut buf);
-    assert_eq!(buf, encode_adj_key_forward("KNOWS", NodeId::from_raw(7)));
-}
-
-#[test]
-fn write_reverse_key_matches_encode() {
-    let mut buf = Vec::new();
-    write_adj_key_reverse("LIKES", NodeId::from_raw(13), &mut buf);
-    assert_eq!(buf, encode_adj_key_reverse("LIKES", NodeId::from_raw(13)));
-}
-
-#[test]
-fn write_key_reuses_buffer_across_calls() {
-    // Buffer grows to fit largest key and does not reallocate on smaller subsequent writes.
-    let mut buf = Vec::new();
-
-    write_adj_key_forward("VERY_LONG_EDGE_TYPE_NAME", NodeId::from_raw(1), &mut buf);
-    let cap_after_first = buf.capacity();
-    assert!(
-        cap_after_first >= 4 + 24 + 5 + 8,
-        "buffer must fit first key"
-    );
-
-    write_adj_key_forward("KNOWS", NodeId::from_raw(2), &mut buf);
-    // Capacity must not decrease (no reallocation for shorter key)
-    assert_eq!(buf.capacity(), cap_after_first);
-    assert_eq!(buf, encode_adj_key_forward("KNOWS", NodeId::from_raw(2)));
-}
-
-#[test]
-fn write_key_clears_before_write() {
-    let mut buf = Vec::new();
-    write_adj_key_forward("FOLLOWS", NodeId::from_raw(1), &mut buf);
-    let first = buf.clone();
-    write_adj_key_forward("KNOWS", NodeId::from_raw(2), &mut buf);
-    // Buffer must contain only the second key, not a concatenation
-    assert_ne!(buf, first);
-    assert_eq!(buf, encode_adj_key_forward("KNOWS", NodeId::from_raw(2)));
+fn a_pushed_adjacency_key_matches_the_encoded_one() {
+    let node = NodeId::from_raw(7);
+    let mut keys = Vec::new();
+    push_adj_key(&mut keys, "KNOWS", node, AdjDirection::Out);
+    push_adj_key(&mut keys, "KNOWS", node, AdjDirection::In);
+    let mut expected = encode_adj_key_forward("KNOWS", node);
+    expected.extend(encode_adj_key_reverse("KNOWS", node));
+    assert_eq!(keys, expected);
 }
 
 #[test]
@@ -467,6 +405,19 @@ fn temporal_edgeprop_key_roundtrip() {
     assert_eq!(vf, 1_700_000_000_000);
 }
 
+/// The key of a version is made in exactly the bytes its length is told to
+/// be, what its type's name has escaped included. Bug prevented: room was
+/// taken for the name as it is given, and the key grew past it.
+#[test]
+fn a_temporal_key_takes_the_bytes_it_is_told_to() {
+    for edge_type in ["WORKS_AT", &":\u{1}".repeat(1_000)] {
+        let told = edgeprop_instance_key_len(edge_type, 8);
+        let [src, tgt] = [7, 11].map(NodeId::from_raw);
+        let key = encode_temporal_edgeprop_key(edge_type, src, tgt, 5);
+        assert_eq!((key.len(), key.capacity()), (told, told));
+    }
+}
+
 #[test]
 fn temporal_edgeprop_key_sorts_by_valid_from_within_pair() {
     let src = NodeId::from_raw(1);
@@ -506,16 +457,23 @@ fn temporal_edgeprop_pair_prefix_contains_all_versions() {
     assert!(!k_other.starts_with(&prefix));
 }
 
+/// The end leaves out a version starting after the instant and none before,
+/// the last one there can be included when the instant is no earlier.
 #[test]
-fn valid_from_upper_bound_key_excludes_strictly_greater() {
+fn the_end_of_versions_excludes_strictly_greater() {
     let src = NodeId::from_raw(1);
     let tgt = NodeId::from_raw(2);
-    let bound = valid_from_upper_bound_key("WORKS_AT", src, tgt, 1500);
-    let k_in = encode_temporal_edgeprop_key("WORKS_AT", src, tgt, 1500);
-    let k_above = encode_temporal_edgeprop_key("WORKS_AT", src, tgt, 1501);
-    // Bound is exclusive: keys < bound are included, k_above sits at the bound.
-    assert!(k_in < bound);
-    assert!(bound <= k_above);
+    let end = |upper| {
+        let mut end = encode_edgeprop_key("WORKS_AT", src, tgt);
+        push_edgeprop_versions_end(&mut end, upper);
+        end
+    };
+    let version = |start| encode_temporal_edgeprop_key("WORKS_AT", src, tgt, start);
+    assert!(version(1500) < end(Some(1500)));
+    assert!(end(Some(1500)) <= version(1501));
+    for unbounded in [None, Some(i64::MAX)] {
+        assert!(version(i64::MAX) < end(unbounded));
+    }
 }
 
 #[test]
@@ -930,11 +888,14 @@ fn a_key_reads_back_whatever_the_name_of_its_type() {
                 target,
             ),
         ] {
+            assert_eq!(key.len(), adj_key_len(name, direction));
             assert_eq!(split_adj_key(&key), Some((name.into(), direction, node)));
             assert!(key.starts_with(&adj_key_prefix(name, direction)));
         }
+        let key = encode_edgeprop_key(name, source, target);
+        assert_eq!(key.len(), edgeprop_key_len(name));
         assert_eq!(
-            decode_edgeprop_key(&encode_edgeprop_key(name, source, target)),
+            decode_edgeprop_key(&key),
             Some((name.to_string(), source, target))
         );
         assert_eq!(
@@ -995,4 +956,89 @@ fn only_reserved_bytes_of_a_name_are_escaped() {
             "{never_written:?}"
         );
     }
+}
+
+/// What a reader reserves before it decodes covers what the decoded
+/// properties hold, for every kind of value and a list of any length. Bytes
+/// that tell of more properties than they hold are refused before any room is
+/// asked for by them.
+#[test]
+fn the_decode_bound_covers_the_decoded_properties() {
+    let map = |entries: usize| {
+        let entries = (0..entries).map(|i| (format!("k{i}"), Value::Int(i as i64)));
+        Value::Map(entries.collect())
+    };
+    let nested = (0..20).map(|n| (format!("key {n}"), Value::Array(vec![Value::Int(n); 3])));
+    let mut lists = vec![
+        vec![],
+        vec![
+            (1, Value::Null),
+            (2, Value::Bool(true)),
+            (3, Value::Float(1.5)),
+            (4, Value::String("t".repeat(5_000))),
+            (5, Value::Binary(vec![7; 300])),
+            (6, Value::Vector(vec![0.5; 64])),
+            (7, Value::Array(vec![Value::String("a".into()); 9])),
+            (8, map(1)),
+            (9, map(12)),
+            (10, Value::Map(nested.collect())),
+            (11, Value::Array(vec![Value::Bool(true); 5_000])),
+        ],
+    ];
+    for len in [1, 3, 100, 20_000] {
+        lists.push((0..len).map(|i| (i, Value::Int(1))).collect());
+    }
+    for props in lists {
+        let bytes = encode_edge_props(&props).expect("encode");
+        let bound = edge_props_decode_bound(&bytes).expect("bound");
+        let decoded = decode_edge_props(&bytes).expect("decode");
+        assert_eq!(decoded, props);
+        let held = edge_props_held_bytes(&decoded);
+        assert!(
+            held <= bound as u64,
+            "{} hold {held} of {bound}",
+            props.len()
+        );
+    }
+    let endless = [0xdd, 0xff, 0xff, 0xff, 0xff];
+    assert!(edge_props_decode_bound(&endless).is_err());
+    assert!(
+        edge_props_decode_bound(&[0x91, 0x01]).is_err(),
+        "not a pair"
+    );
+}
+
+/// The bytes a writer pays for are those it then makes, ordered or not, and
+/// only properties out of order take room to be ordered.
+#[test]
+fn the_encoded_length_is_told_before_encoding() {
+    let ordered = [(1, Value::Int(1)), (2, Value::String("b".repeat(40)))];
+    let not = [ordered[1].clone(), ordered[0].clone(), ordered[1].clone()];
+    let place = core::mem::size_of::<usize>() as u64;
+    for (props, sorting) in [(&ordered[..], 0), (&not[..], 3 * place), (&[], 0)] {
+        assert_eq!(CanonicalEdgeProps::sorting_bytes(props), sorting);
+        let canonical = CanonicalEdgeProps::of(props);
+        let len = canonical.encoded_len().expect("length");
+        let bytes = canonical.to_msgpack_sized(len).expect("encode");
+        assert_eq!((bytes.len(), bytes.capacity()), (len, len));
+        assert_eq!(bytes, encode_edge_props(props).expect("encode"));
+    }
+}
+
+/// An insert that makes the list grow is paid for before it does, one the
+/// list holds already costs nothing, and a refused one leaves it as it was.
+#[test]
+fn a_charged_insert_pays_for_the_list_it_grows() {
+    use crate::budget::QueryBudget;
+    let budget = QueryBudget::new(4 * 8);
+    let mut charge = budget.empty_charge();
+    let mut list = PostingList::new();
+    for uid in [9, 3, 7, 5] {
+        assert!(list.insert_charged(uid, &mut charge).expect("room"));
+    }
+    assert!(!list.insert_charged(7, &mut charge).expect("held already"));
+    assert_eq!(charge.bytes(), 4 * 8);
+    list.insert_charged(4, &mut charge).expect_err("no room");
+    assert_eq!(list.iter().collect::<Vec<_>>(), [3, 5, 7, 9]);
+    assert_eq!(charge.bytes(), 4 * 8);
 }

@@ -292,6 +292,33 @@ fn a_value_written_in_any_order_of_its_members_is_one_value() {
     }
 }
 
+/// A list or a map built around the property is another value, with no
+/// declaration of its own: the fields inside still compare by name, but the
+/// members stand in their order there. The property itself goes on comparing
+/// by its members.
+#[test]
+fn a_new_list_or_map_around_the_property_does_not_take_its_declaration() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = open_declared(dir.path());
+    create(&mut db, "k", body(members())).expect("write");
+    let mut turned = members();
+    turned.reverse();
+    let mut answers = |candidate: Doc| {
+        let mut rows = db
+            .execute_cypher_with_params(
+                "MATCH (n:Fact) RETURN n.body = $c AS alone, \
+                 [n.body] = [$c] AS listed, {v: n.body} = {v: $c} AS mapped",
+                params(vec![("c", Value::Document(candidate))]),
+            )
+            .expect("compare");
+        assert_eq!(rows.len(), 1);
+        let row = rows.remove(0);
+        ["alone", "listed", "mapped"].map(|column| row.get(column) == Some(&Value::Bool(true)))
+    };
+    assert_eq!(answers(reversed(&body(members()))), [true, true, true]);
+    assert_eq!(answers(body(turned)), [true, false, false]);
+}
+
 /// A member differing in any one of its fields is another member, and so
 /// the value another value: its node, its revision, its nested operation,
 /// its result present or absent, its kind.

@@ -950,6 +950,85 @@ fn vector_top_k_pattern_b_alias_via_with() {
     }
 }
 
+/// A ranking compares every row to one vector, so it is planned only for a
+/// query that is one for all of them; any other is sorted, through an alias
+/// as well as directly. Bug prevented: a query read from the row was
+/// evaluated for the first row and compared with every other.
+#[test]
+fn a_ranking_is_planned_for_a_query_that_is_one_for_every_row() {
+    for (query, one) in [
+        ("[1.0, 0.0]", true),
+        ("$q", true),
+        ("[$x, -1.0 + 0.5]", true),
+        ("CASE WHEN $a > 0 THEN $q ELSE [1.0, 0.0] END", true),
+        // A function may answer each row anew.
+        ("coalesce($q, [1.0, 0.0])", false),
+        ("n.q", false),
+        ("[n.a, 0.0]", false),
+        ("[[1.0, n.a], [0.0, 1.0]]", false),
+        ("CASE WHEN n.a > 0 THEN $q ELSE [1.0, 0.0] END", false),
+        ("[rand(), 0.0]", false),
+        ("COLLECT { MATCH (m:Query) RETURN m.x }", false),
+    ] {
+        // Whether the ranking is planned for the alias of a score as well.
+        for (function, direction, operator, by_alias) in [
+            ("vector_distance", "", "VectorTopK", true),
+            ("vector_similarity", "DESC", "VectorTopK", true),
+            ("maxsim_score", "DESC", "MaxSimTopK", false),
+        ] {
+            let key = format!("{function}(n.e, {query})");
+            let direct = format!("MATCH (n:T) RETURN n ORDER BY {key} {direction} LIMIT 2");
+            let aliased = format!(
+                "MATCH (n:T) WITH n, {key} AS d ORDER BY d {direction} LIMIT 2 RETURN n, d"
+            );
+            for (statement, one) in [(direct, one), (aliased, one && by_alias)] {
+                let plan = format!("{:?}", plan_root(&statement));
+                assert_eq!(plan.contains(operator), one, "{statement}: {plan}");
+                assert_eq!(plan.contains("Sort {"), !one, "{statement}: {plan}");
+            }
+        }
+    }
+}
+
+/// The distance a ranking adds to its rows hides nothing the projection above
+/// reads of them, and the columns keep their order; where it would, or where
+/// equal rows are given once before they are counted, the rows are sorted.
+/// Bugs prevented: an alias named as the node overwrote it, and LIMIT was
+/// taken below DISTINCT.
+#[test]
+fn a_ranking_by_an_alias_keeps_what_the_projection_reads() {
+    let key = "vector_distance(n.e, [1.0, 0.0])";
+    for (items, column, aliases) in [
+        (format!("n AS o, {key} AS n"), "_n", ["o", "n"]),
+        (format!("{key} AS n, n.title AS t"), "_n", ["n", "t"]),
+        (format!("{key} AS m, n.title AS t"), "_m", ["m", "t"]),
+        (format!("{key} AS d, n.title AS t"), "d", ["d", "t"]),
+    ] {
+        let alias = if aliases[0] == "o" { "n" } else { aliases[0] };
+        let query = format!("MATCH (n:T), (m:M) RETURN {items} ORDER BY {alias} LIMIT 2");
+        let LogicalOp::Project { input, items, .. } = plan_root(&query) else {
+            panic!("{query}");
+        };
+        let named: Vec<_> = items.iter().filter_map(|i| i.alias.as_deref()).collect();
+        assert_eq!(named, aliases, "{query}");
+        let slots: Vec<_> = items.iter().filter_map(|i| i.slot.as_deref()).collect();
+        assert_eq!(slots, [column], "{query}");
+        let LogicalOp::VectorTopK { distance_alias, .. } = *input else {
+            panic!("{query}: {input:?}");
+        };
+        assert_eq!(distance_alias.as_deref(), Some(column), "{query}");
+    }
+    for (projection, ranked) in [
+        (format!("WITH *, {key} AS d ORDER BY d"), true),
+        (format!("WITH *, {key} AS n ORDER BY n"), false),
+        (format!("WITH DISTINCT {key} AS d ORDER BY d"), false),
+    ] {
+        let query = format!("MATCH (n:T) {projection} LIMIT 2 RETURN 1 AS one");
+        let root = plan_root(&query);
+        assert_eq!(find_vector_top_k(&root).is_some(), ranked, "{query}");
+    }
+}
+
 /// A distance the rows were grouped by was computed below the grouping, whose
 /// rows have no vector left to search by: it is sorted as it is.
 #[test]
@@ -1095,6 +1174,279 @@ fn order_by_projected_columns_sorts_above_the_projection() {
             "{query}: sort above the projection: {root:?}"
         );
     }
+}
+
+/// The columns the plan of `query` answers with, in the order of its items.
+fn answered(query: &str) -> Vec<String> {
+    let mut at = &plan_root(query);
+    loop {
+        match at {
+            LogicalOp::Project { items, .. } => {
+                return items
+                    .iter()
+                    .map(|item| output_name(&item.expr, item.alias.as_deref()))
+                    .collect();
+            }
+            LogicalOp::Sort { input, .. }
+            | LogicalOp::Limit { input, .. }
+            | LogicalOp::Skip { input, .. } => at = input,
+            other => panic!("{query}: no projection: {other:?}"),
+        }
+    }
+}
+
+/// The projection a statement answers with has the names as written, given or
+/// not; the one before it keeps them apart from properties. A name the
+/// statement gives comes after a variable having such a property.
+#[test]
+fn an_answer_has_its_names_as_written() {
+    for (query, columns) in [
+        ("RETURN 1 AS `a.b`", &["a.b"][..]),
+        ("MATCH (`a.b`) RETURN `a.b`, `a.b`.k", &["a.b.k", "a.b"]),
+        ("MATCH (r) RETURN 1 AS `r.n`, r", &["r", "r.n"]),
+        ("MATCH (`a.b`) WITH `a.b`, 1 AS k RETURN *", &["k", "a.b"]),
+        ("MATCH (`a.b`) RETURN count(`a.b`)", &["count"]),
+        ("CREATE (`a.b`:L)", &["a.b"]),
+        ("CALL db.labels() YIELD label AS `a.b`", &["a.b"]),
+        (
+            "MATCH (a) CLONE NODE a AS b WITH b AS `c.d` SET `c.d`.k = 1",
+            &["c.d"],
+        ),
+        ("RETURN 1 AS `a.b` SKIP 1 LIMIT 1", &["a.b"]),
+    ] {
+        assert_eq!(answered(query), columns, "{query}");
+        let shown = format!("{:?}", plan_root(query));
+        for column in columns
+            .iter()
+            .filter(|c| c.contains('.') && !c.ends_with(".k"))
+        {
+            assert!(
+                shown.contains(&format!("alias: Some({column:?})")),
+                "{shown}"
+            );
+        }
+    }
+    // Before the answer a name is no property.
+    let LogicalOp::Project { input, .. } = plan_root("WITH 1 AS `a.b` RETURN `a.b` AS k") else {
+        panic!("a projection");
+    };
+    let shown = format!("{input:?}");
+    assert!(shown.contains("@a`b") && !shown.contains("a.b"), "{shown}");
+}
+
+/// A plan without a name with a dot is left as it was: no projection is added
+/// and `*` stays.
+#[test]
+fn an_answer_without_a_dotted_name_is_left_as_it_is() {
+    assert!(matches!(
+        plan_root("CREATE (a:L)"),
+        LogicalOp::CreateNode { .. }
+    ));
+    let LogicalOp::Project { items, .. } = plan_root("MATCH (n) RETURN *, 1 AS k") else {
+        panic!("a projection");
+    };
+    assert_eq!(items[0].expr, crate::plan::expr::Expr::Star);
+    let ordered = plan_root("MATCH (n) RETURN n.`a.b` AS k ORDER BY k");
+    assert!(matches!(ordered, LogicalOp::Sort { .. }), "{ordered:?}");
+}
+
+/// Rows whose columns are named as written are put in order before they are:
+/// a key reads the property or the alias, as it says, past an aggregation too.
+#[test]
+fn an_answer_is_ordered_before_its_columns_are_named() {
+    for (query, over_aggregate) in [
+        (
+            "MATCH (r) RETURN r, r.a AS `r.n` ORDER BY r.n, `r.n`",
+            false,
+        ),
+        (
+            "MATCH (r) RETURN r, max(r.a) AS `r.n` ORDER BY r.n, `r.n`",
+            true,
+        ),
+    ] {
+        let LogicalOp::Project { input, .. } = plan_root(query) else {
+            panic!("{query}: the projection last");
+        };
+        let LogicalOp::Sort { input, items } = *input else {
+            panic!("{query}: the order below it: {input:?}");
+        };
+        assert_eq!(items[0].expr, property("r", "n"), "{query}");
+        assert_ne!(items[1].expr, property("r", "n"), "{query}");
+        let aggregate = matches!(*input, LogicalOp::Aggregate { .. });
+        assert_eq!(aggregate, over_aggregate, "{query}");
+    }
+}
+
+fn property(variable: &str, key: &str) -> crate::plan::expr::Expr {
+    crate::plan::expr::Expr::Property {
+        base: Box::new(crate::plan::expr::Expr::Variable(variable.into())),
+        key: key.into(),
+    }
+}
+
+/// Where only the projection has the value of a key, or takes equal rows
+/// once, the order stays over it: both names are apart there, the value is
+/// made once, and another projection moves it to the column as written.
+#[test]
+fn a_value_made_once_is_named_after_the_order() {
+    use crate::plan::expr::Expr as PExpr;
+    let made = |root: &LogicalOp| format!("{root:?}").matches("name: \"rand\"").count();
+    for (query, distinct) in [
+        (
+            "MATCH (r) RETURN r, rand() AS `r.n` ORDER BY `r.n`, r.n",
+            false,
+        ),
+        (
+            "MATCH (r) RETURN r, rand() AS `r.n` ORDER BY `r.n`, r.n, id(r) LIMIT 2",
+            false,
+        ),
+        (
+            "MATCH (r) RETURN *, rand() AS `r.n` ORDER BY `r.n`, r.n",
+            false,
+        ),
+        (
+            "MATCH (r) RETURN DISTINCT r, rand() AS `r.n` ORDER BY `r.n`, r.n",
+            true,
+        ),
+    ] {
+        let root = plan_root(query);
+        assert_eq!(made(&root), 1, "{query}: {root:?}");
+        let LogicalOp::Project {
+            input,
+            items,
+            distinct: false,
+            ..
+        } = root
+        else {
+            panic!("{query}: a projection naming the rest");
+        };
+        let named: Vec<_> = items
+            .iter()
+            .map(|i| (&i.expr, i.alias.as_deref()))
+            .collect();
+        let apart = PExpr::Variable("@r`n".into());
+        let node = PExpr::Variable("r".into());
+        assert_eq!(named, [(&node, None), (&apart, Some("r.n"))], "{query}");
+        let sort = match *input {
+            LogicalOp::Limit { input, .. } => *input,
+            other => other,
+        };
+        let LogicalOp::Sort { input, items: keys } = sort else {
+            panic!("{query}: the order: {sort:?}");
+        };
+        assert_eq!(keys[0].expr, apart, "{query}");
+        assert_eq!(keys[1].expr, property("r", "n"), "{query}");
+        assert!(
+            matches!(*input, LogicalOp::Project { distinct: d, .. } if d == distinct),
+            "{query}: {input:?}"
+        );
+    }
+    // An expression without a name is not computed again either.
+    let root = plan_root("MATCH (r) RETURN DISTINCT r.a, rand(), 1 AS `r.n` ORDER BY `r.n`");
+    assert_eq!(made(&root), 1, "{root:?}");
+}
+
+/// A variable the projection drops leaves no place for a key made once,
+/// however its column is written.
+#[test]
+fn an_order_by_a_dropped_variable_and_a_value_made_once_is_refused() {
+    let query = parse("MATCH (r) RETURN rand() AS `r.n` ORDER BY `r.n`, r.k").expect("parse");
+    let refused = build_logical_plan(&query);
+    assert!(
+        matches!(&refused, Err(PlanError::OrderByColumnNotRepeatable { column }) if column == "r.n"),
+        "{refused:?}"
+    );
+}
+
+/// A key goes below the projection when it reads a column of the rows there,
+/// whatever its own variables are called, and stays over it for a value the
+/// projection computes, not to have that computed twice.
+#[test]
+fn a_key_stays_over_the_projection_only_for_what_that_computes() {
+    for (value, key, stays) in [
+        ("x", "[x IN [1] | `a.b`][0]", false),
+        ("x", "reduce(x = 0, k IN [1] | x + `a.b`)", false),
+        ("x.k", "[k IN [1] | `a.b`][0]", false),
+        ("3", "`a.b`", false),
+        ("toUpper(x)", "`a.b`", true),
+        ("toUpper(x)", "[x IN [1] | `a.b`][0]", true),
+        // Computed, and not read by the key.
+        ("toUpper(x)", "x", false),
+        ("x", "[(x)-->(m) | `a.b`][0]", true),
+    ] {
+        let query = format!("MATCH (x) RETURN x AS y, {value} AS `a.b` ORDER BY {key}");
+        let LogicalOp::Project { input, .. } = plan_root(&query) else {
+            panic!("{query}: the projection naming the rows last");
+        };
+        let LogicalOp::Sort { input, .. } = *input else {
+            panic!("{query}: the order below it: {input:?}");
+        };
+        let over = matches!(*input, LogicalOp::Project { .. });
+        assert_eq!(over, stays, "{query}: {input:?}");
+    }
+}
+
+/// Past DISTINCT a local variable of any name leaves the projected property
+/// where it is, and one not projected is still refused.
+#[test]
+fn a_local_variable_does_not_hide_a_projected_property() {
+    for local in ["k", "z", "`r.n`"] {
+        let of = |property: &str| {
+            let query = format!(
+                "MATCH (r) RETURN DISTINCT r.n AS `r.n`, 5 AS k \
+                 ORDER BY [{local} IN [1] | r.{property}][0]"
+            );
+            build_logical_plan(&parse(&query).expect("parse"))
+        };
+        assert!(of("n").is_ok(), "{local}: {:?}", of("n"));
+        let refused = of("m");
+        assert!(
+            matches!(&refused, Err(PlanError::OrderByOutOfScope { variable, .. }) if variable == "r"),
+            "{local}: {refused:?}"
+        );
+    }
+}
+
+/// A fused score is ranked below the projection that computes it, whether or
+/// not another names its column.
+#[test]
+fn a_score_under_a_dotted_alias_is_still_fused() {
+    for alias in ["s", "`s.s`"] {
+        let query = format!(
+            "MATCH (d:Doc) RETURN d.title, doc_score(d, [1.0, 0.0]) AS {alias} \
+             ORDER BY {alias} DESC LIMIT 3"
+        );
+        let shown = format!("{:?}", plan_root(&query));
+        assert!(shown.contains("DocScore {"), "{query}: {shown}");
+        assert!(!shown.contains("name: \"doc_score\""), "{query}: {shown}");
+    }
+}
+
+/// What a clause makes from a bound node is among what it answers with. The
+/// variables clauses are joined on stay those every row binds.
+#[test]
+fn what_a_clause_makes_is_answered_and_not_joined_on() {
+    for query in [
+        "MATCH (a) CLONE NODE a AS b",
+        "MATCH (a) DETACH DOCUMENT a.d AS (b:L)-[:HAS_D]->(a)",
+    ] {
+        let root = plan_root(query);
+        let names = answered_variables(&root);
+        for name in ["a", "b"] {
+            assert!(names.iter().any(|n| n == name), "{query}: {names:?}");
+        }
+        assert!(collect_op_variables(&root).is_empty(), "{query}");
+    }
+}
+
+/// EXPLAIN shows a name as written, and a literal that reads like the plan's
+/// own form of one as it is.
+#[test]
+fn explain_respells_names_and_not_literals() {
+    let shown = plan("MATCH (`a.b`:L) WHERE `a.b`.k = '@a`b' RETURN `a.b` AS `c.d`").explain();
+    assert!(shown.contains("a.b") && shown.contains("c.d"), "{shown}");
+    assert!(shown.contains("@a`b"), "{shown}");
+    assert_eq!(shown.matches('@').count(), 1, "{shown}");
 }
 
 /// Past DISTINCT or an aggregation only the projected columns exist: ORDER
@@ -2397,6 +2749,54 @@ fn fold_predicate_single_leaf_is_unwrapped() {
     let folded =
         fold_predicate(vec![VectorPredicate::LabelEq("Item".into())]).expect("single leaf");
     assert!(matches!(folded, VectorPredicate::LabelEq(_)));
+}
+
+/// A property whose subquery reads only what is bound before its element stays
+/// in the pattern; one that reads the element, the relationship leading to it
+/// or anything further on is asked for once the pattern is found.
+#[test]
+fn a_property_reading_ahead_is_asked_for_after_the_pattern() {
+    let filtered = |pattern: &str| {
+        let plan = plan(&format!("MATCH {pattern} RETURN 1"));
+        let LogicalOp::Project { input, .. } = plan.root else {
+            panic!("a projection over {pattern}");
+        };
+        matches!(*input, LogicalOp::Filter { .. })
+    };
+    for before in [
+        "(a)-[r:R]->(n {k: COUNT { MATCH (a)-->() }})",
+        "(a)-[r:R]->(b)-[q:Q {k: COUNT { MATCH (b)-->() }}]->(n)",
+        "(a)-[r:R]->(b)-[:Q]->(n {k: COUNT { MATCH (x) WHERE x.i = r.i }})",
+        "(n {k: COUNT { MATCH (x)-->() }})",
+    ] {
+        assert!(!filtered(before), "{before}");
+    }
+    for ahead in [
+        "(n {k: COUNT { MATCH (n)-->() }})",
+        "(a)-[r:R]->(n {k: COUNT { MATCH (x) WHERE x.i = r.i }})",
+        "(a)-[r:R {k: COUNT { MATCH (n)-->() }}]->(n)",
+        "({k: COUNT { MATCH (n)-->() }})-[:R]->(n)",
+        "(a {k: COUNT { MATCH (n)-->() }}), (n)",
+        "(a)-[r:R*1..2 {k: COUNT { MATCH (n)-->() }}]->(n)",
+        "p = (a)-[:R*1..2 {k: COUNT { MATCH (n)-->() }}]->(n)",
+    ] {
+        assert!(filtered(ahead), "{ahead}");
+    }
+}
+
+/// A key that reads the scanned variable in a subquery is no key to look it
+/// up by.
+#[test]
+fn a_subquery_of_the_variable_references_it() {
+    let lowered = |of: &str| {
+        let ast = parse(&format!("RETURN COUNT {{ MATCH ({of})-->() }} AS k")).expect("parses");
+        let crate::cypher::ast::Clause::Return(clause) = &ast.clauses[0] else {
+            panic!("a RETURN");
+        };
+        crate::planner::lower_expr(&clause.items[0].expr).expect("lowers")
+    };
+    assert!(expr_references_var(&lowered("n"), "n"));
+    assert!(!expr_references_var(&lowered("m"), "n"));
 }
 
 #[test]

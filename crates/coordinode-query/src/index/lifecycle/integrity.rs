@@ -24,8 +24,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use coordinode_core::blocking::may_block;
-use coordinode_core::budget::{BudgetStop, QueryBudget, Thrown};
+use coordinode_core::budget::{MemoryCharge, QueryBudget};
 use coordinode_core::graph::node::{NodeId, NodeRecord};
 use coordinode_core::index::derive::{EntryOwner, IndexInterpretation};
 use coordinode_modality::{
@@ -35,9 +34,8 @@ use coordinode_modality::{
 use coordinode_storage::engine::transaction::Transaction;
 
 use super::{
-    IndexBuildService, Shared, begin, begin_catalog_move, cannot_move_here,
-    folding::wake_on_cancel, given_up, is_being_applied, is_contention, move_attempts, next_token,
-    panic_message, text,
+    IndexBuildService, Shared, WaitEnd, begin, begin_catalog_move, cannot_move_here,
+    is_being_applied, is_contention, move_attempts, next_token, panic_message, text,
 };
 use crate::index::definition::{
     BuildFailure, GenerationId, IndexBuildRecord, IndexDefinition, IndexId, IndexState, IndexType,
@@ -57,9 +55,6 @@ const MAX_PASSES: u32 = 3;
 /// How long the maintenance thread waits for a report before it looks at
 /// the periodic checks again.
 const MAINTENANCE_TICK: Duration = Duration::from_secs(1);
-
-/// How often a waiter whose executor lost the check looks at the record.
-const LOST_POLL: Duration = Duration::from_millis(20);
 
 /// One admitted check as this process waits for it. Its waiters hold it, so
 /// what a later check of the generation comes to is never taken for its
@@ -779,7 +774,7 @@ impl IndexBuildService {
             };
             if let Some(slot) = self.shared.checks.lock().get_mut(&record.generation) {
                 slot.end(check.admission, &Executed::Outcome(outcome));
-                self.shared.check_done.notify_all();
+                self.shared.check_done.changed();
             }
         }
         record.admit_check()
@@ -886,46 +881,56 @@ impl IndexBuildService {
     ///
     /// # Errors
     ///
-    /// The integrity record could not be read.
+    /// The integrity record could not be read; a `timeout` whose end the
+    /// clock cannot represent, refused before any wait.
     pub fn wait_check(
         &self,
         generation: GenerationId,
         timeout: Option<Duration>,
     ) -> Result<Option<CheckOutcome>, StoreError> {
-        let deadline = timeout.map(super::end_of_wait).transpose()?;
-        self.wait_check_until(generation, deadline, None)
+        self.wait_check_to(generation, WaitEnd::after(timeout, None)?)
     }
 
     /// [`Self::wait_check`] up to `deadline` (`None`: until it has an
-    /// outcome). Ended as well once `cancelled` resolves, the check going on:
-    /// at once for a check this service runs, at the next look at the record,
-    /// some milliseconds later, for one it does not.
+    /// outcome). The cancellation and the deadline of `statement` end it too,
+    /// the check going on.
     ///
     /// # Errors
     ///
-    /// [`BudgetStop::Cancelled`] for a caller cancelled before the check had
-    /// an outcome; the integrity record could not be read.
+    /// [`StoreError::Budget`] when `statement` was stopped before the check
+    /// had an outcome; the integrity record could not be read.
     pub fn wait_check_until(
         &self,
         generation: GenerationId,
         deadline: Option<Instant>,
-        mut cancelled: Option<Thrown<'_>>,
+        statement: Option<&QueryBudget>,
     ) -> Result<Option<CheckOutcome>, StoreError> {
-        if let Some(cancelled) = &mut cancelled {
-            wake_on_cancel(&self.shared, cancelled, |shared| {
-                let _parked = shared.checks.lock();
-                shared.check_done.notify_all();
-            });
-        }
-        let mut checks = self.shared.checks.lock();
+        let end = WaitEnd {
+            at: deadline,
+            statement,
+        };
+        self.wait_check_to(generation, end)
+    }
+
+    /// The outcome of the check of `generation`, waited for up to `end`.
+    fn wait_check_to(
+        &self,
+        generation: GenerationId,
+        end: WaitEnd<'_>,
+    ) -> Result<Option<CheckOutcome>, StoreError> {
         // The check waited for is chosen here, once: another one of the
         // generation, admitted later, has an outcome of its own.
-        let awaited = checks
-            .get(&generation)
-            .and_then(|slot| slot.awaited.last().map(Arc::clone));
+        let awaited = {
+            let checks = self.shared.checks.lock();
+            let slot = checks.get(&generation);
+            slot.and_then(|slot| slot.awaited.last().map(Arc::clone))
+        };
         let mut admission = awaited.as_ref().map(|check| check.admission);
         if let Some(check) = awaited {
+            let done = &self.shared.check_done;
             loop {
+                // Before the check is looked at, as in `Self::wait_to`.
+                let seen = done.seen();
                 match check.ended.get() {
                     Some(Executed::Outcome(outcome)) => return Ok(Some(outcome.clone())),
                     Some(Executed::Replaced) => return Ok(Some(replaced_unread())),
@@ -934,22 +939,12 @@ impl IndexBuildService {
                 }
                 #[cfg(any(test, feature = "test-hooks"))]
                 super::on_operation_wait();
-                if given_up(cancelled.as_ref()) {
-                    return Err(StoreError::Budget(BudgetStop::Cancelled));
+                if end.come()? {
+                    return Ok(None);
                 }
-                match deadline {
-                    Some(at) => {
-                        if may_block(|| self.shared.check_done.wait_until(&mut checks, at))
-                            .timed_out()
-                        {
-                            return Ok(None);
-                        }
-                    }
-                    None => may_block(|| self.shared.check_done.wait(&mut checks)),
-                }
+                end.wait(&[(done, seen)]);
             }
         }
-        drop(checks);
         let store = LocalIndexStore::new(self.shared.env.engine());
         loop {
             let outcome = match store.load_integrity(generation)? {
@@ -964,18 +959,10 @@ impl IndexBuildService {
             if outcome.is_some() {
                 return Ok(outcome);
             }
-            if given_up(cancelled.as_ref()) {
-                return Err(StoreError::Budget(BudgetStop::Cancelled));
-            }
-            let Some(at) = deadline else {
-                may_block(|| std::thread::sleep(LOST_POLL));
-                continue;
-            };
-            let now = Instant::now();
-            if now >= at {
+            if end.come()? {
                 return Ok(None);
             }
-            may_block(|| std::thread::sleep(LOST_POLL.min(at - now)));
+            end.rest();
         }
     }
 
@@ -1034,7 +1021,7 @@ impl IndexBuildService {
                 Ok(()) => {
                     if let Some(slot) = self.shared.checks.lock().get_mut(&generation) {
                         slot.end(admission, &Executed::Outcome(CheckOutcome::Cancelled));
-                        self.shared.check_done.notify_all();
+                        self.shared.check_done.changed();
                     }
                     return Ok(true);
                 }
@@ -1055,43 +1042,108 @@ impl IndexBuildService {
     ///
     /// The records could not be read.
     pub fn checks(&self) -> Result<Vec<CheckStatus>, StoreError> {
-        let store = LocalIndexStore::new(self.shared.env.engine());
-        let records = store.list_integrity()?;
-        let mut out = Vec::with_capacity(records.len());
-        for record in records {
-            let index = store
-                .load_definition(record.index)?
-                .map(|d| super::BuildIndex::of(&d));
-            let check = record.check.as_ref();
-            let (running_here, met) = {
-                let checks = self.shared.checks.lock();
-                let slot = checks.get(&record.generation);
-                let of_record = |awaited: &&Arc<AwaitedCheck>| {
-                    check.is_some_and(|check| check.admission == awaited.admission)
-                };
-                let met = match slot
-                    .and_then(|slot| slot.awaited.iter().find(of_record))
-                    .and_then(|awaited| awaited.ended.get())
-                {
-                    Some(Executed::Outcome(CheckOutcome::Failed(reason))) => Some(reason.clone()),
-                    _ => None,
-                };
-                (slot.is_some_and(|slot| slot.executing), met)
-            };
-            let failure = match check.map(|check| &check.state) {
-                Some(CheckState::Failed { reason }) => Some(reason.clone()),
-                Some(CheckState::Accepted | CheckState::Running { .. }) => met,
-                Some(CheckState::Done | CheckState::Cancelled) | None => None,
-            };
-            out.push(CheckStatus {
-                generation: record.generation,
-                running_here,
-                failure,
-                index,
-                record,
-            });
-        }
+        let budget = QueryBudget::new(u64::MAX);
+        let mut out = Vec::new();
+        self.visit_checks(&budget.empty_charge(), |status| {
+            out.push(status);
+            Ok::<_, StoreError>(())
+        })?;
         Ok(out)
+    }
+
+    /// The checks [`Self::checks`] lists, handed to `visit` one at a time.
+    /// Each is charged to the budget of `within` until `visit` returns; what
+    /// a visitor keeps it pays for itself.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::checks`]; [`StoreError::Budget`] when the budget refuses;
+    /// whatever `visit` refuses with.
+    pub(crate) fn visit_checks<E: From<StoreError>>(
+        &self,
+        within: &MemoryCharge<'_>,
+        mut visit: impl FnMut(CheckStatus) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let store = LocalIndexStore::new(self.shared.env.engine());
+        store.visit_integrity(within, |record| {
+            let mut shown = within.empty_like();
+            visit(self.check_of(&store, record, &mut shown)?)
+        })
+    }
+
+    /// The check of `generation` as [`Self::checks`] shows it, read without
+    /// the others; `None` when the catalog records none.
+    ///
+    /// # Errors
+    ///
+    /// The record could not be read.
+    pub fn check_status(
+        &self,
+        generation: GenerationId,
+    ) -> Result<Option<CheckStatus>, StoreError> {
+        let budget = QueryBudget::new(u64::MAX);
+        self.check_status_within(generation, &mut budget.empty_charge())
+    }
+
+    /// [`Self::check_status`] charged to `held` before it is read: `held` is
+    /// kept as long as the status is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::check_status`]; [`StoreError::Budget`] when it does not
+    /// fit.
+    pub(crate) fn check_status_within(
+        &self,
+        generation: GenerationId,
+        held: &mut MemoryCharge<'_>,
+    ) -> Result<Option<CheckStatus>, StoreError> {
+        let store = LocalIndexStore::new(self.shared.env.engine());
+        let Some(record) = store.integrity_within(generation, held)? else {
+            return Ok(None);
+        };
+        self.check_of(&store, record, held).map(Some)
+    }
+
+    /// The check `record` keeps, as inspection shows it; the index it names
+    /// is charged to `held`.
+    fn check_of(
+        &self,
+        store: &LocalIndexStore<'_>,
+        record: IndexIntegrityRecord,
+        held: &mut MemoryCharge<'_>,
+    ) -> Result<CheckStatus, StoreError> {
+        let index = super::BuildIndex::read(store, record.index, held)?;
+        let check = record.check.as_ref();
+        let of_record = |awaited: &&Arc<AwaitedCheck>| {
+            check.is_some_and(|check| check.admission == awaited.admission)
+        };
+        let (running_here, met) = {
+            let checks = self.shared.checks.lock();
+            let slot = checks.get(&record.generation);
+            let met = slot.and_then(|slot| slot.awaited.iter().find(of_record));
+            (slot.is_some_and(|slot| slot.executing), met.cloned())
+        };
+        let failure = match check.map(|check| &check.state) {
+            Some(CheckState::Failed { reason }) => Some(reason),
+            Some(CheckState::Accepted | CheckState::Running { .. }) => {
+                match met.as_ref().and_then(|awaited| awaited.ended.get()) {
+                    Some(Executed::Outcome(CheckOutcome::Failed(reason))) => Some(reason),
+                    _ => None,
+                }
+            }
+            Some(CheckState::Done | CheckState::Cancelled) | None => None,
+        };
+        if let Some(reason) = failure {
+            held.grow(reason.len() as u64)?;
+        }
+        let failure = failure.cloned();
+        Ok(CheckStatus {
+            generation: record.generation,
+            running_here,
+            failure,
+            index,
+            record,
+        })
     }
 
     /// Take up every check the catalog records without an outcome, as after
@@ -1167,7 +1219,7 @@ impl IndexBuildService {
             match committed {
                 Ok(()) => {
                     env.registry()
-                        .register_published(env.engine(), next.clone())
+                        .register_published(env.engine(), next.id)
                         .map_err(|e| e.to_string())?;
                     self.submit(next.generation)?;
                     return Ok(next);
@@ -1740,7 +1792,7 @@ impl Shared {
                             .entry(generation)
                             .or_default()
                             .end_before(taken.admission);
-                        self.check_done.notify_all();
+                        self.check_done.changed();
                         active.push(Active {
                             generation,
                             taken,
@@ -1922,7 +1974,7 @@ impl Shared {
                 // The next open takes up what the catalog holds.
                 slot.end_each(&Executed::Lost, |_| true);
             }
-            self.check_done.notify_all();
+            self.check_done.changed();
             let followed = slot.awaited.last().is_some_and(|check| !check.has_ended());
             slot.executing = followed;
             (followed, !followed && core::mem::take(&mut slot.marked))
@@ -1999,7 +2051,8 @@ impl Shared {
                         slot.executing = false;
                     }
                 }
-                self.check_done.notify_all();
+                drop(checks);
+                self.check_done.changed();
                 Err(format!("start the check executor: {e}"))
             }
         }

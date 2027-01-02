@@ -1,4 +1,5 @@
 use super::*;
+use coordinode_core::budget::QueryBudget;
 
 fn slow_queries() -> ProcedureSignature {
     ProcedureSignature::new("db.test.slow", ProcedureMode::Read, "test")
@@ -12,6 +13,48 @@ fn required() -> ProcedureSignature {
     ProcedureSignature::new("db.test.required", ProcedureMode::Write, "test").input(
         FieldSignature::new("ids", ValueType::List(Box::new(ValueType::Integer))),
     )
+}
+
+/// `given` bound to `signature` with room for all of it.
+fn bound(signature: &ProcedureSignature, given: &[Value]) -> Result<Vec<Value>, ProcedureError> {
+    let budget = QueryBudget::new(1 << 20);
+    let mut paid = budget.empty_charge();
+    let bound = bind_arguments(
+        signature,
+        given.len(),
+        |at| Ok(Evaluated::Borrowed(&given[at])),
+        &mut paid,
+    )
+    .map_err(refusal)?;
+    let beyond: u64 = bound.iter().map(beyond_slot).sum();
+    assert_eq!(paid.bytes(), slots_bytes(signature.inputs.len()) + beyond);
+    Ok(bound)
+}
+
+/// The output columns bound, each as its place, its variable and whether it
+/// takes its value.
+fn yielded<'y>(
+    signature: &'y ProcedureSignature,
+    yields: Option<&'y [YieldColumn]>,
+    standalone: bool,
+) -> Result<Vec<(usize, &'y str, bool)>, ProcedureError> {
+    let budget = QueryBudget::new(1 << 20);
+    let mut paid = budget.empty_charge();
+    let bindings = bind_yields(signature, yields, standalone, &mut paid).map_err(refusal)?;
+    let held = bindings.capacity() * core::mem::size_of::<YieldBinding<'_>>();
+    assert_eq!(paid.bytes(), held as u64);
+    Ok(bindings
+        .iter()
+        .map(|binding| (binding.at, binding.variable, binding.takes))
+        .collect())
+}
+
+/// The procedure's own refusal in `error`.
+fn refusal(error: ExecutionError) -> ProcedureError {
+    match error {
+        ExecutionError::Procedure(refused) => refused,
+        other => panic!("not a procedure's refusal: {other}"),
+    }
 }
 
 /// The listed signature spells inputs with defaults, types and outputs.
@@ -31,25 +74,22 @@ fn signature_renders_inputs_defaults_and_outputs() {
 /// Omitted trailing arguments take their defaults.
 #[test]
 fn missing_arguments_with_defaults_are_filled() {
-    let bound = bind_arguments(&slow_queries(), vec![Value::Int(5)]).unwrap();
+    let bound = bound(&slow_queries(), &[Value::Int(5)]).unwrap();
     assert_eq!(bound, vec![Value::Int(5), Value::Float(0.5)]);
 }
 
 /// An integer passed for a FLOAT input is widened.
 #[test]
 fn integers_widen_to_float_inputs() {
-    let bound = bind_arguments(&slow_queries(), vec![Value::Int(5), Value::Int(1)]).unwrap();
+    let bound = bound(&slow_queries(), &[Value::Int(5), Value::Int(1)]).unwrap();
     assert_eq!(bound, vec![Value::Int(5), Value::Float(1.0)]);
 }
 
 /// A surplus argument is refused, with the counts.
 #[test]
 fn surplus_arguments_are_refused() {
-    let err = bind_arguments(
-        &slow_queries(),
-        vec![Value::Int(1), Value::Int(2), Value::Int(3)],
-    )
-    .unwrap_err();
+    let given = [Value::Int(1), Value::Int(2), Value::Int(3)];
+    let err = bound(&slow_queries(), &given).unwrap_err();
     assert_eq!(
         err,
         ProcedureError::TooManyArguments {
@@ -63,7 +103,7 @@ fn surplus_arguments_are_refused() {
 /// A required argument left out is refused by name.
 #[test]
 fn missing_required_argument_is_refused() {
-    let err = bind_arguments(&required(), Vec::new()).unwrap_err();
+    let err = bound(&required(), &[]).unwrap_err();
     assert!(matches!(
         err,
         ProcedureError::MissingArgument { ref argument, .. } if argument == "ids"
@@ -74,7 +114,7 @@ fn missing_required_argument_is_refused() {
 /// every element is checked.
 #[test]
 fn wrong_types_are_refused() {
-    let err = bind_arguments(&slow_queries(), vec![Value::String("ten".into())]).unwrap_err();
+    let err = bound(&slow_queries(), &[Value::String("ten".into())]).unwrap_err();
     assert_eq!(
         err,
         ProcedureError::ArgumentType {
@@ -84,11 +124,8 @@ fn wrong_types_are_refused() {
             found: "STRING".into(),
         }
     );
-    let err = bind_arguments(
-        &required(),
-        vec![Value::Array(vec![Value::Int(1), Value::String("x".into())])],
-    )
-    .unwrap_err();
+    let mixed = Value::Array(vec![Value::Int(1), Value::String("x".into())]);
+    let err = bound(&required(), &[mixed]).unwrap_err();
     assert!(
         matches!(err, ProcedureError::ArgumentType { ref expected, .. } if expected == "LIST<INTEGER>")
     );
@@ -97,8 +134,42 @@ fn wrong_types_are_refused() {
 /// NULL fits any declared type; the procedure decides what it means.
 #[test]
 fn null_fits_any_type() {
-    let bound = bind_arguments(&slow_queries(), vec![Value::Null, Value::Null]).unwrap();
+    let bound = bound(&slow_queries(), &[Value::Null, Value::Null]).unwrap();
     assert_eq!(bound, vec![Value::Null, Value::Null]);
+}
+
+/// An argument there is no room for refuses the call before it is copied.
+#[test]
+fn an_argument_past_the_budget_is_refused() {
+    let signature = ProcedureSignature::new("db.test.echo", ProcedureMode::Read, "test")
+        .input(FieldSignature::new("value", ValueType::Any));
+    let value = Value::String("x".repeat(4096));
+    let budget = QueryBudget::new(4096);
+    let mut paid = budget.empty_charge();
+    let refused = bind_arguments(
+        &signature,
+        1,
+        |_| Ok(Evaluated::Borrowed(&value)),
+        &mut paid,
+    );
+    assert!(matches!(
+        refused,
+        Err(ExecutionError::Budget(BudgetStop::Memory { .. }))
+    ));
+    assert!(budget.memory_peak() < 4096, "nothing was charged for it");
+}
+
+/// What returned rows take is refused when a `u64` does not count it, by the
+/// rows alone or by what their values hold, and is never a wrapped number.
+#[test]
+fn rows_beyond_a_u64_have_no_size() {
+    let row = |width: u64| 24 + width * core::mem::size_of::<Value>() as u64;
+    assert_eq!(rows_bytes(0, 2, u64::MAX - row(2)), Some(0));
+    assert_eq!(rows_bytes(3, 2, 5), Some(3 * (row(2) + 5)));
+    assert_eq!(rows_bytes(1, 0, 0), Some(row(0)));
+    assert_eq!(rows_bytes(1 << 61, 2, 0), None);
+    assert_eq!(rows_bytes(2, 2, u64::MAX / 2), None);
+    assert_eq!(rows_bytes(1, 2, u64::MAX), None);
 }
 
 /// YIELD resolves columns to positions and binds aliases.
@@ -108,14 +179,73 @@ fn yields_resolve_columns_and_aliases() {
         YieldColumn {
             column: "count".into(),
             variable: "c".into(),
+            asked: false,
+            changed: false,
+            told: false,
         },
         YieldColumn {
             column: "query".into(),
             variable: "query".into(),
+            asked: false,
+            changed: false,
+            told: false,
         },
     ];
-    let bound = bind_yields(&slow_queries(), Some(&yields), false).unwrap();
-    assert_eq!(bound, vec![(1, "c".into()), (0, "query".into())]);
+    let signature = slow_queries();
+    let bound = yielded(&signature, Some(&yields), false).unwrap();
+    assert_eq!(bound, [(1, "c", true), (0, "query", true)]);
+}
+
+/// A column yielded twice gives its value to the last variable; the earlier
+/// ones copy it.
+#[test]
+fn only_the_last_binding_of_a_column_takes_it() {
+    let yields =
+        [("query", "a"), ("count", "n"), ("query", "b")].map(|(column, variable)| YieldColumn {
+            column: column.into(),
+            variable: variable.into(),
+            asked: false,
+            changed: false,
+            told: false,
+        });
+    let signature = slow_queries();
+    let bound = yielded(&signature, Some(&yields), false).unwrap();
+    assert_eq!(bound, [(0, "a", false), (1, "n", true), (0, "b", true)]);
+}
+
+/// Bindings there is no room for are refused.
+#[test]
+fn bindings_past_the_budget_are_refused() {
+    let budget = QueryBudget::new(1);
+    let signature = slow_queries();
+    let refused = bind_yields(&signature, None, true, &mut budget.empty_charge());
+    assert!(matches!(
+        refused,
+        Err(ExecutionError::Budget(BudgetStop::Memory { .. }))
+    ));
+}
+
+/// Only an output declared a node is told to be one, and only to a statement
+/// that has to know.
+#[test]
+fn a_binding_tells_a_node_by_the_signature() {
+    let signature = ProcedureSignature::new("app.pair", ProcedureMode::Read, "A pair.")
+        .output("node", ValueType::Node)
+        .output("number", ValueType::Integer);
+    for told in [true, false] {
+        let yields = ["node", "number"].map(|name| YieldColumn {
+            column: name.into(),
+            variable: name.into(),
+            asked: true,
+            changed: true,
+            told,
+        });
+        let budget = QueryBudget::new(1 << 20);
+        let mut paid = budget.empty_charge();
+        let bound = bind_yields(&signature, Some(&yields), false, &mut paid).unwrap();
+        let tells: Vec<bool> = bound.iter().map(|binding| binding.tells_node).collect();
+        assert_eq!(tells, [told, false]);
+    }
 }
 
 /// A yielded column the procedure lacks is refused.
@@ -124,8 +254,11 @@ fn unknown_yield_is_refused() {
     let yields = [YieldColumn {
         column: "nosuch".into(),
         variable: "nosuch".into(),
+        asked: false,
+        changed: false,
+        told: false,
     }];
-    let err = bind_yields(&slow_queries(), Some(&yields), true).unwrap_err();
+    let err = yielded(&slow_queries(), Some(&yields), true).unwrap_err();
     assert!(matches!(err, ProcedureError::UnknownOutput { ref column, .. } if column == "nosuch"));
 }
 
@@ -133,13 +266,14 @@ fn unknown_yield_is_refused() {
 /// must name them, unless the procedure has none.
 #[test]
 fn absent_yield_depends_on_position_and_outputs() {
-    let all = bind_yields(&slow_queries(), None, true).unwrap();
-    assert_eq!(all, vec![(0, "query".into()), (1, "count".into())]);
+    let signature = slow_queries();
+    let all = yielded(&signature, None, true).unwrap();
+    assert_eq!(all, [(0, "query", true), (1, "count", true)]);
     assert!(matches!(
-        bind_yields(&slow_queries(), None, false),
+        yielded(&signature, None, false),
         Err(ProcedureError::YieldRequired { .. })
     ));
-    assert!(bind_yields(&required(), None, false).unwrap().is_empty());
+    assert!(yielded(&required(), None, false).unwrap().is_empty());
 }
 
 /// Only WRITE and SCHEMA procedures make a statement a write.

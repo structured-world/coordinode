@@ -104,35 +104,88 @@ fn names(db: &mut Database, query: &str) -> Vec<String> {
     out
 }
 
-/// A node with a deep history holds its versions together while the one valid
-/// now is chosen, and that history is charged to the statement: a limit below
-/// it stops the read with the memory refusal, never a row of a version that
-/// is not current; within the limit the state valid now is returned.
+/// The state valid now is chosen as the versions of a node pass by, one held at
+/// a time: a limit a short history is read within is enough for a deep one,
+/// whether the versions passed over carry the label looked for or not. Bug
+/// prevented: all of them were held until the last, so that a node could not be
+/// read once its history had outgrown the limit.
 #[test]
-fn a_deep_single_node_history_is_read_within_the_statement_budget() {
-    use coordinode_core::budget::BudgetStop;
-    use coordinode_embed::db::{DatabaseError, StatementOptions};
-    let mut db = open_db();
-    let now = now_us();
-    let id = create(&mut db, "current", now - YEAR, Some(now + 10 * YEAR));
-    for k in 0..2_000i64 {
-        let from = now - 2 * YEAR - (k + 1) * 1_000_000;
-        seed_version(&db, id, &format!("old {k:04}"), from, Some(from + 500_000));
-    }
-    let query = "MATCH (n:Emp) RETURN n.name AS name";
+fn a_deep_history_takes_no_more_memory_to_read_than_a_short_one() {
+    use coordinode_embed::db::StatementOptions;
     let small = StatementOptions {
         query_memory_limit: Some(64 << 10),
         ..StatementOptions::default()
     };
-    let refused = db.execute_cypher_shared_with(query, None, None, &small);
-    assert!(
-        matches!(
-            refused,
-            Err(DatabaseError::Budget(BudgetStop::Memory { .. }))
-        ),
-        "{refused:?}"
-    );
-    assert_eq!(names(&mut db, query), ["current"]);
+    for depth in [2, 2_000] {
+        let mut db = open_db();
+        db.execute_cypher("CREATE LABEL Urgent AUXILIARY")
+            .expect("auxiliary label");
+        let now = now_us();
+        let id = create(&mut db, "current", now - YEAR, Some(now + 10 * YEAR));
+        db.execute_cypher("MATCH (n:Emp) SET n:Urgent")
+            .expect("the label");
+        for k in 0..depth {
+            let from = now - 2 * YEAR - (k + 1) * 1_000_000;
+            seed_version(&db, id, &format!("old {k:04}"), from, Some(from + 500_000));
+        }
+        for label in ["Emp", "Urgent"] {
+            let query = format!("MATCH (n:{label}) RETURN n.name AS name");
+            let rows = db
+                .execute_cypher_shared_with(&query, None, None, &small)
+                .unwrap_or_else(|refused| panic!("{query} over {depth} versions: {refused:?}"));
+            let found: Vec<_> = rows.rows.iter().map(|row| row.get("name")).collect();
+            assert_eq!(
+                found,
+                [Some(&Value::String("current".into()))],
+                "{query} over {depth} versions"
+            );
+        }
+    }
+}
+
+/// A label beside the type of a temporal node is found where the state at the
+/// instant carries it: not once the version with it ended, was followed by one
+/// without it, or its node was deleted, nor before it starts; and a later
+/// version without it hides nothing now.
+#[test]
+fn an_auxiliary_label_is_found_only_where_the_state_carries_it() {
+    let mut db = open_db();
+    db.execute_cypher("CREATE LABEL Urgent AUXILIARY")
+        .expect("auxiliary label");
+    let now = now_us();
+    let mut urgent = |name: &str, from: i64, to: Option<i64>| {
+        let to = to.map_or(String::new(), |to| format!(", valid_to: {to}"));
+        let created = db
+            .execute_cypher(&format!(
+                "CREATE (n:Emp:Urgent {{name: '{name}', valid_from: {from}{to}}}) RETURN n"
+            ))
+            .expect(name);
+        match created[0].get("n") {
+            Some(Value::Int(id)) => *id as u64,
+            other => panic!("node id: {other:?}"),
+        }
+    };
+    let kept = urgent("kept", now - YEAR, None);
+    urgent("ended", now - 3 * YEAR, Some(now - YEAR));
+    let left = urgent("left", now - 3 * YEAR, None);
+    urgent("deleted", now - YEAR, None);
+    urgent("to come", now + YEAR, None);
+    seed_version(&db, kept, "kept", now + YEAR, None);
+    seed_version(&db, left, "left", now - YEAR, None);
+    db.execute_cypher("MATCH (n:Emp {name: 'deleted'}) DELETE n")
+        .expect("delete");
+
+    let plain = "MATCH (n:Urgent) RETURN n.name AS name";
+    assert_eq!(names(&mut db, plain), ["kept"]);
+    let at = |db: &mut Database, t: i64| {
+        names(
+            db,
+            &format!("MATCH (n:Urgent) WHERE temporal_active_at(n, {t}) RETURN n.name AS name"),
+        )
+    };
+    assert_eq!(at(&mut db, now - 2 * YEAR), ["ended", "left"]);
+    assert_eq!(at(&mut db, now - YEAR / 2), ["deleted", "kept"]);
+    assert_eq!(at(&mut db, now + 2 * YEAR), ["to come"]);
 }
 
 /// The version valid now is returned; an older backfill written after it

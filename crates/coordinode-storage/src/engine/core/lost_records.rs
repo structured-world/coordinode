@@ -150,8 +150,10 @@ impl LostRecords {
                     _ => continue,
                 };
                 if holds(&spans, key) {
-                    let stored = value
-                        .map(|value| revision::stored(RECORDS, key, value, *ts).as_ref().to_vec());
+                    let stored = match value {
+                        Some(value) => Some(revision::stored(RECORDS, key, value, *ts)?.to_vec()),
+                        None => None,
+                    };
                     let versions = history.records.entry(key.clone()).or_default();
                     versions.insert(*ts, stored);
                 }

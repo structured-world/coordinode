@@ -925,6 +925,67 @@ fn a_candidate_is_put_in_force_in_place_of_the_facts() {
     assert!(!schema.activate_candidate());
 }
 
+/// A definition is declared by the facts it is published with, its candidate's
+/// while they are being proved; what a declaration does not state, the
+/// constraints and the revision, tells nothing apart.
+#[test]
+fn a_definition_is_declared_by_the_facts_last_published() {
+    use crate::index::identity::GenerationId;
+    let declared = |property: &str, implies: &[&str]| {
+        let mut schema = LabelSchema::new_node_id("User");
+        schema.set_mode(SchemaMode::Flexible);
+        schema.add_property(PropertyDef::new(property, PropertyType::String));
+        schema.set_implies(implies.iter().map(|&l| l.into()).collect());
+        schema
+    };
+    let mut current = declared("name", &["Thing"]);
+    current.schema_revision = 7;
+    current.add_constraint(constraint("u_name", &["name"], ConstraintKind::NotNull));
+    assert!(current.is_declared_by(&declared("name", &["Thing"])));
+    assert!(!current.is_declared_by(&declared("nick", &["Thing"])));
+    assert!(!current.is_declared_by(&declared("name", &[])));
+    let mut strict = declared("name", &["Thing"]);
+    strict.set_mode(SchemaMode::Strict);
+    assert!(!current.is_declared_by(&strict));
+    let mut other = declared("name", &["Thing"]);
+    other.name = "Role".into();
+    assert!(!current.is_declared_by(&other));
+
+    let candidate = |implies| super::LabelCandidate {
+        properties: declared("nick", &[]).properties,
+        mode: SchemaMode::Flexible,
+        implies,
+        operation: GenerationId::from_raw(3),
+    };
+    current.set_candidate(candidate(None));
+    assert!(current.is_declared_by(&declared("nick", &["Thing"])));
+    assert!(
+        !current.is_declared_by(&declared("name", &["Thing"])),
+        "the facts in force are being replaced"
+    );
+    current.set_candidate(candidate(Some(Vec::new())));
+    assert!(current.is_declared_by(&declared("nick", &[])));
+    assert!(!current.is_declared_by(&declared("nick", &["Thing"])));
+}
+
+/// A declaration replacing a definition takes over what it does not state
+/// itself, and nothing else.
+#[test]
+fn a_declaration_takes_over_the_constraints_of_the_definition_it_replaces() {
+    let mut earlier = LabelSchema::new_node_id("User");
+    earlier.add_property(PropertyDef::new("name", PropertyType::String));
+    earlier.add_constraint(constraint("u_name", &["name"], ConstraintKind::NotNull));
+    let expected = earlier.clone();
+    let mut declared = LabelSchema::new_node_id("User");
+    declared.add_property(PropertyDef::new("nick", PropertyType::Int));
+    let facts = declared.properties.clone();
+    declared.succeed(&mut earlier);
+    assert_eq!(declared.constraints(), expected.constraints());
+    assert_eq!(declared.placement, expected.placement);
+    assert_eq!(declared.shard_keys, expected.shard_keys);
+    assert_eq!(declared.properties, facts);
+}
+
 /// A definition only settles another's candidate when it is that one with the
 /// candidate in force, or without it, the checks proved with it established
 /// or gone. One still carrying a candidate, or changing anything besides,
@@ -1067,6 +1128,22 @@ fn a_candidate_replaces_the_implications_only_when_activated() {
     );
 }
 
+/// Replacing the implications hands back those before as they were held, and
+/// holds the new ones sorted, each once; none at all replaces them too.
+#[test]
+fn replaced_implications_are_handed_back() {
+    let mut schema = LabelSchema::new_node_id("Goal");
+    let list = |names: &[&str]| names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
+    assert!(
+        schema
+            .replace_implies(list(&["Work", "Thing", "Work"]))
+            .is_empty()
+    );
+    assert_eq!(schema.implies(), ["Thing", "Work"]);
+    assert_eq!(schema.replace_implies(Vec::new()), ["Thing", "Work"]);
+    assert!(schema.implies().is_empty());
+}
+
 /// The implication facts read from an encoded definition are the full
 /// decode's: its kind and implications in force, or with its candidate in
 /// force, falling back to those in force for a candidate leaving them as
@@ -1153,6 +1230,31 @@ fn the_implications_under_each_outcome_are_read_alone() {
         )
     );
     LabelSchema::implication_outcomes_from_msgpack(b"\x01").expect_err("no definition");
+}
+
+/// How a label's rows are kept is read alone as the whole definition says it,
+/// in every combination, past every other field.
+#[test]
+fn the_row_facts_read_alone_match_the_full_definition() {
+    for temporal in [false, true] {
+        for columnar in [false, true] {
+            let mut schema = LabelSchema::new_node_id("Goal");
+            schema.add_property(PropertyDef::new("title", PropertyType::String));
+            schema.set_implies(vec!["Thing".into()]);
+            schema.set_temporal(temporal);
+            if columnar {
+                schema.storage_layout = StorageLayout::Columnar;
+            }
+            let bytes = schema.to_msgpack().expect("encode");
+            let facts = LabelSchema::row_facts_from_msgpack(&bytes).expect("facts");
+            let whole = LabelSchema::from_msgpack(&bytes).expect("decode");
+            assert_eq!(facts.temporal, whole.temporal);
+            assert_eq!(facts.columnar, whole.is_columnar());
+            assert_eq!((facts.temporal, facts.columnar), (temporal, columnar));
+            let cut = &bytes[..bytes.len() / 2];
+            assert!(LabelSchema::row_facts_from_msgpack(cut).is_err(), "cut off");
+        }
+    }
 }
 
 /// The kinds tell apart what each one checks: presence, per-node checking
@@ -1282,6 +1384,73 @@ fn the_identity_shape_follows_the_definition() {
     temporal.set_temporal(true);
     temporal.resolve_identity(None).expect("temporal");
     assert_eq!(IdentityShape::of(Some(&temporal)), IdentityShape::Temporal);
+}
+
+/// How the edges of a type are told apart is read alone as the whole
+/// definition says it, for every type that can identify one, past every other
+/// field; a definition cut off, or identified by a type that cannot, is
+/// refused.
+#[test]
+fn the_identity_read_alone_matches_the_full_definition() {
+    use crate::graph::cardinality::{CardinalityMeasure as M, Direction as D};
+
+    let mut constrained = EdgeTypeSchema::new("OWNS");
+    constrained.add_property(PropertyDef::new("since", PropertyType::Map));
+    constrained
+        .declare_cardinality(owns(D::Outgoing, M::EdgeInstances))
+        .expect("declared");
+    let mut schemas = vec![EdgeTypeSchema::new("OWNS"), constrained];
+    for value_type in [
+        PropertyType::String,
+        PropertyType::Int,
+        PropertyType::Float,
+        PropertyType::Bool,
+        PropertyType::Timestamp,
+        PropertyType::Blob,
+        PropertyType::Binary,
+    ] {
+        for temporal in [false, true] {
+            let mut schema = EdgeTypeSchema::new("KNOWS");
+            schema.set_temporal(temporal);
+            schema.add_property(PropertyDef::new("k", value_type.clone()).not_null());
+            schema.resolve_identity(Some("k")).expect("identity");
+            schemas.push(schema);
+        }
+    }
+    for start in [None, Some(PropertyType::Timestamp), Some(PropertyType::Int)] {
+        let mut schema = EdgeTypeSchema::new("WORKS_AT");
+        schema.set_temporal(true);
+        if let Some(start) = start {
+            schema.add_property(PropertyDef::new(VALID_FROM, start));
+        }
+        schema.resolve_identity(None).expect("by its start");
+        schemas.push(schema);
+    }
+    for schema in &schemas {
+        let bytes = schema.to_msgpack().expect("encode");
+        let identity = EdgeTypeSchema::identity_from_msgpack(&bytes).expect("identity");
+        let whole = EdgeTypeSchema::from_msgpack(&bytes).expect("decode");
+        let told_by = whole.discriminator();
+        let told_by = told_by.map(|told_by| (told_by.column.as_str(), told_by.value_type.clone()));
+        assert_eq!(identity.discriminator, told_by, "{schema:?}");
+        assert_eq!(identity.temporal, whole.temporal, "{schema:?}");
+        assert_eq!(
+            identity.is_start_identified(),
+            whole.is_start_identified(),
+            "{schema:?}"
+        );
+        let cut = &bytes[..bytes.len() - 1];
+        EdgeTypeSchema::identity_from_msgpack(cut).expect_err("cut off");
+    }
+
+    let mut unidentifying = EdgeTypeSchema::new("KNOWS");
+    unidentifying.discriminator = Some(EdgeDiscriminator {
+        column: "k".into(),
+        value_type: PropertyType::Map,
+    });
+    let bytes = unidentifying.to_msgpack().expect("encode");
+    let refused = EdgeTypeSchema::identity_from_msgpack(&bytes).expect_err("a map");
+    assert!(refused.to_string().contains("Map"), "{refused}");
 }
 
 /// Each record that names a relationship type decodes to that name, and no

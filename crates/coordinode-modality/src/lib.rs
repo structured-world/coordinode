@@ -74,8 +74,10 @@ pub mod error;
 pub mod index;
 pub mod index_def;
 pub mod node;
+pub mod record_key;
 pub mod schema;
 pub mod spatial;
+pub mod staged;
 pub mod stats;
 pub mod table_key;
 pub mod timeseries;
@@ -84,7 +86,7 @@ pub mod vector;
 
 pub use blob::{BlobStore, LocalBlobStore};
 pub use document::{DocumentStore, LocalDocumentStore};
-pub use edge::{EdgeInstance, EdgeStore, LocalEdgeStore};
+pub use edge::{EdgeInstance, EdgePropList, EdgeStore, LocalEdgeStore};
 pub use encrypted_index::{
     EncryptedIndexDefinition, EncryptedIndexStore, LocalEncryptedIndexStore,
 };
@@ -102,8 +104,10 @@ pub use index_def::{
     ProfileSource, SelectionPart, TextFieldConfig, TextIndexConfig, VectorIndexConfig,
 };
 pub use node::{LocalNodeStore, NodeStore, RowPage, VersionState};
-pub use schema::{LocalSchemaStore, SchemaStore};
+pub use record_key::{AdjacencyKey, EdgeKeys, NodeRecordKey};
+pub use schema::{LabelDependence, LocalSchemaStore, SchemaStore};
 pub use spatial::{Bbox, Crs, LocalSpatialStore, Point, SpatialStore, distance};
+pub use staged::StagedRecords;
 pub use stats::{LocalStatsStore, StatsStore};
 pub use table_key::{LocalTableKeyStore, TableKeyStore};
 pub use timeseries::{

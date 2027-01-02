@@ -58,7 +58,7 @@ impl Users for TestEnv {
             .expect("admit build");
         commit(&mut txn).expect("commit publication");
         self.registry
-            .register_published(&self.engine, def.clone())
+            .register_published(&self.engine, def.id)
             .expect("register");
         def
     }
@@ -1955,6 +1955,162 @@ fn a_build_behind_an_older_transaction_shows_the_wait() {
     );
 }
 
+/// A build the catalog has no record of, a member's own, is listed among the
+/// recorded ones by its generation, before the last of them and after it
+/// alike, and a recorded one shows its record and where it stands. A list
+/// cut short by its reader shows nothing past that.
+#[test]
+fn builds_without_a_record_are_listed_among_the_recorded_ones() {
+    let env = env();
+    let index = |name: &str| IndexDescriptor::btree(name, "User", "email");
+    let first = env.admit(index("first"), BuildFailure::Withdraw).generation;
+    let store = LocalIndexStore::new(&env.engine);
+    let mut txn = env.begin();
+    let unrecorded = store
+        .publish_definition_txn(&mut txn, index("unrecorded"))
+        .expect("publish")
+        .generation;
+    commit(&mut txn).expect("commit publication");
+    let last = env.admit(index("last"), BuildFailure::Withdraw).generation;
+    let beyond = GenerationId::from_raw(last.as_raw() + 1_000);
+    assert!(first < unrecorded && unrecorded < last);
+    let builds = service(&env);
+    let seat = BuildPhase::AwaitingSeat;
+    builds
+        .shared
+        .phases
+        .lock()
+        .extend([unrecorded, last, beyond].map(|generation| (generation, seat)));
+
+    let listed = builds.builds().expect("inspect");
+    let shown: Vec<_> = listed
+        .iter()
+        .map(|status| {
+            let name = status.index.as_ref().and_then(|i| i.name.as_deref());
+            (
+                status.generation,
+                status.record.is_some(),
+                status.phase,
+                name,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (first, true, None, Some("first")),
+            (unrecorded, false, Some(seat), None),
+            (last, true, Some(seat), Some("last")),
+            (beyond, false, Some(seat), None),
+        ]
+    );
+
+    let budget = QueryBudget::new(1 << 20);
+    let mut seen = Vec::new();
+    let stopped = builds.visit_builds(&budget.empty_charge(), |status| {
+        seen.push(status.generation);
+        if status.generation == unrecorded {
+            return Err(StoreError::Budget(
+                coordinode_core::budget::BudgetStop::Cancelled,
+            ));
+        }
+        Ok(())
+    });
+    assert!(
+        matches!(
+            stopped,
+            Err(StoreError::Budget(
+                coordinode_core::budget::BudgetStop::Cancelled
+            ))
+        ),
+        "{stopped:?}"
+    );
+    assert_eq!(seen, [first, unrecorded]);
+    assert_eq!(budget.memory_used(), 0, "a list cut short kept a charge");
+}
+
+/// The name of an index is paid for before its definition is decoded,
+/// whether its build or its check is listed or asked for alone: a long name
+/// is refused where only the short record fits, leaving nothing charged,
+/// and shown where there is room for it. Bug prevented: only the record was
+/// charged, and the definition decoded and its name copied beside it unpaid.
+#[test]
+fn a_long_index_name_is_paid_for_before_it_is_read() {
+    const NAME: usize = 16 << 10;
+    let env = env();
+    env.put_user(1, "a@x");
+    let name = "n".repeat(NAME);
+    let def = env.admit(
+        IndexDescriptor::btree(name.as_str(), "User", "email"),
+        BuildFailure::Withdraw,
+    );
+    let builds = service(&env);
+    builds.submit(def.generation).expect("submit");
+    builds.wait(def.generation, None).expect("build");
+    let operation = builds.request_check(def.id).expect("check");
+    builds
+        .wait_check(operation, Some(Duration::from_secs(30)))
+        .expect("wait")
+        .expect("checked");
+
+    type Read<'r> = &'r dyn Fn(&mut MemoryCharge<'_>) -> Result<Option<BuildIndex>, StoreError>;
+    let build_listed: Read<'_> = &|within| {
+        let mut index = None;
+        builds.visit_builds(within, |status| {
+            index = status.index;
+            Ok::<_, StoreError>(())
+        })?;
+        Ok(index)
+    };
+    let build_alone: Read<'_> = &|held| {
+        let status = builds.status_within(def.generation, Duration::ZERO, held)?;
+        Ok(status.and_then(|status| status.index))
+    };
+    let check_listed: Read<'_> = &|within| {
+        let mut index = None;
+        builds.visit_checks(within, |status| {
+            index = status.index;
+            Ok::<_, StoreError>(())
+        })?;
+        Ok(index)
+    };
+    let check_alone: Read<'_> = &|held| {
+        let status = builds.check_status_within(def.generation, held)?;
+        Ok(status.and_then(|status| status.index))
+    };
+    for (what, read) in [
+        ("builds listed", build_listed),
+        ("build alone", build_alone),
+        ("checks listed", check_listed),
+        ("check alone", check_alone),
+    ] {
+        let short = QueryBudget::new(NAME as u64);
+        let refused = read(&mut short.empty_charge());
+        assert!(
+            matches!(
+                refused,
+                Err(StoreError::Budget(
+                    coordinode_core::budget::BudgetStop::Memory { .. }
+                ))
+            ),
+            "{what}: {refused:?}"
+        );
+        assert!(
+            short.memory_peak() > 0,
+            "{what}: refused at the record, not at the name"
+        );
+        assert_eq!(short.memory_used(), 0, "{what}: a refusal kept a charge");
+
+        let ample = QueryBudget::new(8 * NAME as u64);
+        let index = read(&mut ample.empty_charge())
+            .expect(what)
+            .expect("the index is named");
+        assert_eq!(index.name.as_deref(), Some(name.as_str()), "{what}");
+        assert!(ample.memory_peak() > NAME as u64, "{what}: the name unpaid");
+        assert_eq!(ample.memory_used(), 0, "{what}: a charge was kept");
+    }
+}
+
 /// A backfill that outwaits the configured wait for older transactions
 /// fails its build, and the new index is withdrawn.
 #[test]
@@ -2924,7 +3080,7 @@ fn admit_repairing(env: &TestEnv) -> IndexDefinition {
         .expect("admit build");
     commit(&mut txn).expect("commit publication");
     env.registry
-        .register_published(&env.engine, def.clone())
+        .register_published(&env.engine, def.id)
         .expect("register");
     def
 }
@@ -3828,5 +3984,182 @@ fn a_lookup_build_holds_every_label_of_a_node_relabelled_since_its_registration(
             )
             .expect("read the postings");
         assert_eq!(members, vec![1], "the postings of {label:?}");
+    }
+}
+
+fn test_clock() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    u64::try_from(start.elapsed().as_nanos()).expect("a short test")
+}
+
+/// What `wait` answers a statement cancelled while it waits, then one whose
+/// deadline passes while it does.
+pub(super) fn stopped_while_waiting<T>(
+    wait: impl Fn(&QueryBudget) -> Result<T, StoreError>,
+) -> [Result<T, StoreError>; 2] {
+    const SOON: Duration = Duration::from_millis(100);
+    let flag = coordinode_core::budget::CancelFlag::new();
+    let cancelled = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(SOON);
+            flag.cancel();
+        });
+        wait(&QueryBudget::new(u64::MAX).with_cancel(flag.clone()))
+    });
+    let deadline = test_clock() + SOON.as_nanos() as u64;
+    let late = wait(&QueryBudget::new(u64::MAX).with_deadline(deadline, test_clock));
+    [cancelled, late]
+}
+
+pub(super) fn assert_stopped<T: core::fmt::Debug>(answers: &[Result<T, StoreError>; 2]) {
+    use coordinode_core::budget::BudgetStop;
+    assert!(
+        matches!(
+            answers,
+            [
+                Err(StoreError::Budget(BudgetStop::Cancelled)),
+                Err(StoreError::Budget(BudgetStop::Deadline)),
+            ]
+        ),
+        "{answers:?}"
+    );
+}
+
+/// A statement inspecting a build with a wait stops when it is cancelled or
+/// out of time, whether an executor of its own process has the build or it
+/// follows the record of another's; the build goes on and publishes its
+/// index. Bug prevented: the wait saw only its own bound.
+#[test]
+fn a_stopped_inspection_leaves_its_build_running() {
+    let env = env();
+    env.put_user(1, "a@x");
+    let def = env.admit(
+        IndexDescriptor::btree("user_email", "User", "email"),
+        BuildFailure::Withdraw,
+    );
+    let (executing, following) = (service(&env), service(&env));
+    let older = older_transaction(&env);
+    executing.submit(def.generation).expect("submit");
+    await_running(&env, &def, None);
+
+    for builds in [&executing, &following] {
+        assert_stopped(&stopped_while_waiting(|budget| {
+            let wait = Duration::from_secs(3);
+            let status = builds.status_within(def.generation, wait, &mut budget.empty_charge());
+            status.map(|status| status.is_some())
+        }));
+    }
+    assert!(
+        matches!(
+            env.record(&def).expect("record").state,
+            BuildState::Running { .. }
+        ),
+        "nobody cancelled the build"
+    );
+
+    drop(older);
+    assert!(matches!(
+        executing.wait(def.generation, None).expect("wait"),
+        Some(IndexBuildOutcome::Published { .. })
+    ));
+    assert_eq!(env.holders(&def, "a@x"), [1]);
+}
+
+/// A statement waiting for its build with no bound of its own still ends when
+/// it is stopped; an outcome the build already has is told even to a stopped
+/// statement, from the executor and from the record alike.
+#[test]
+fn a_stopped_statement_is_told_an_outcome_already_reached() {
+    let env = env();
+    env.put_user(1, "a@x");
+    let def = env.admit(
+        IndexDescriptor::btree("user_email", "User", "email"),
+        BuildFailure::Withdraw,
+    );
+    let (executing, following) = (service(&env), service(&env));
+    let older = older_transaction(&env);
+    executing.submit(def.generation).expect("submit");
+    await_running(&env, &def, None);
+    for builds in [&executing, &following] {
+        assert_stopped(&stopped_while_waiting(|budget| {
+            builds.wait_within(def.generation, None, budget)
+        }));
+    }
+    let running = QueryBudget::new(u64::MAX);
+    let bounded = executing
+        .wait_within(def.generation, Some(Duration::from_millis(50)), &running)
+        .expect("its own bound is no stop");
+    assert!(bounded.is_none(), "still running: {bounded:?}");
+
+    drop(older);
+    executing.wait(def.generation, None).expect("wait");
+    let stopped = QueryBudget::new(u64::MAX);
+    stopped.cancel();
+    for builds in [&executing, &following] {
+        assert!(matches!(
+            builds
+                .wait_within(def.generation, None, &stopped)
+                .expect("an outcome is known"),
+            Some(IndexBuildOutcome::Published { .. })
+        ));
+    }
+}
+
+/// A statement waiting for an executor of its process sleeps until the build
+/// ends or the statement is stopped, and is told at once. Bug prevented: it
+/// looked again every 20 ms while nothing changed.
+#[test]
+fn a_statement_waiting_for_its_build_is_woken_by_events_alone() {
+    const LONG: Duration = Duration::from_secs(30);
+    let env = env();
+    env.put_user(1, "a@x");
+    let def = env.admit(
+        IndexDescriptor::btree("user_email", "User", "email"),
+        BuildFailure::Withdraw,
+    );
+    let builds = service(&env);
+    let mut older = Some(older_transaction(&env));
+    builds.submit(def.generation).expect("submit");
+    await_running(&env, &def, None);
+
+    for cancelled in [true, false] {
+        let budget = QueryBudget::new(u64::MAX);
+        let (told, parks) = std::thread::scope(|scope| {
+            let wait = scope.spawn(|| {
+                let told = builds.wait_within(def.generation, None, &budget);
+                (told, coordinode_core::wait::parks())
+            });
+            let deadline = Instant::now() + LONG;
+            while builds.waiting() == 0 {
+                assert!(Instant::now() < deadline, "the statement never waited");
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            if cancelled {
+                budget.cancel();
+            } else {
+                drop(older.take());
+            }
+            wait.join().expect("the statement")
+        });
+        if cancelled {
+            assert!(
+                matches!(
+                    told,
+                    Err(StoreError::Budget(
+                        coordinode_core::budget::BudgetStop::Cancelled
+                    ))
+                ),
+                "{told:?}"
+            );
+        } else {
+            assert!(
+                matches!(told, Ok(Some(IndexBuildOutcome::Published { .. }))),
+                "{told:?}"
+            );
+        }
+        assert!(parks <= 2, "cancelled={cancelled}: parked {parks} times");
+        assert_eq!(builds.waiting(), 0, "its place is given up");
     }
 }

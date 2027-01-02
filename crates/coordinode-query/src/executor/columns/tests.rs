@@ -42,6 +42,25 @@ fn a_node_used_whole_keeps_every_property() {
     }
 }
 
+/// The dot in a name changes nothing of what a statement keeps: without a
+/// RETURN only what it reads, with `RETURN *` everything.
+#[test]
+fn a_dotted_name_is_cut_as_any_other() {
+    for (query, kept) in [
+        ("MATCH ($:R) WHERE $.p = 1", Some(vec!["p".to_owned()])),
+        ("MATCH ($:R) RETURN $", None),
+    ] {
+        for (written, planned) in [("n", "n"), ("`n.m`", "@n`m")] {
+            let query = query.replace('$', written);
+            assert_eq!(wanted(&columns(&query).unwrap(), planned), kept, "{query}");
+        }
+    }
+    for written in ["n", "`n.m`"] {
+        let query = format!("MATCH ({written}:R) RETURN *");
+        assert!(columns(&query).is_none(), "{query}");
+    }
+}
+
 /// id() and labels() read columns every row keeps, so they leave the cut.
 #[test]
 fn id_and_labels_leave_the_cut() {
@@ -57,6 +76,61 @@ fn an_uncovered_operator_keeps_everything() {
         "MATCH (a:R)-[:T]->(b:R) RETURN a.q AS q",
         "MATCH (a:R) SET a.q = 1",
         "MATCH (a:R) RETURN *",
+    ] {
+        assert_eq!(columns(query), None, "{query}");
+    }
+}
+
+/// A SET below a property reads that property of the row, what its value reads
+/// and what the statement reads around it, and is told to change nodes; a
+/// reading statement is not.
+/// Bug prevented: a change of one small field decoded and paid for every other
+/// property of the node, whatever its size.
+#[test]
+fn a_change_below_a_property_keeps_what_the_statement_reads() {
+    for (query, kept) in [
+        ("MATCH (a:R) SET a.meta.seen = 1", vec!["meta"]),
+        (
+            "MATCH (a:R {p: 1}) WHERE a.q = 2 SET a.meta.seen = a.r + 1, a.meta.x.y = a.s",
+            vec!["meta", "p", "q", "r", "s"],
+        ),
+        (
+            "MATCH (a:R) SET a.meta.seen = 1 RETURN a.t AS t, id(a) AS i",
+            vec!["meta", "t"],
+        ),
+        (
+            "MATCH (a:R) SET a.meta.seen = 1 WITH a WHERE a.u = 1 RETURN a.t AS t",
+            vec!["meta", "t", "u"],
+        ),
+    ] {
+        let c = columns(query).unwrap_or_else(|| panic!("{query}: not covered"));
+        assert_eq!(wanted(&c, "a").unwrap(), kept, "{query}");
+        assert!(c.changes_nodes(), "{query}");
+    }
+    assert!(
+        !columns("MATCH (a:R) RETURN a.q AS q")
+            .unwrap()
+            .changes_nodes()
+    );
+}
+
+/// A node a statement with such a SET reads whole keeps every property, and
+/// so does each of one with a SET of any other form beside it.
+#[test]
+fn a_change_below_a_property_does_not_cut_a_node_read_whole() {
+    for query in [
+        "MATCH (a:R) SET a.meta.seen = 1 RETURN a",
+        "MATCH (a:R) SET a.meta.seen = size(keys(a))",
+        "MATCH (a:R) SET a.meta.seen = 1 WITH a AS b RETURN b.q AS q",
+    ] {
+        let c = columns(query).unwrap_or_else(|| panic!("{query}: not covered"));
+        assert_eq!(wanted(&c, "a"), None, "{query}");
+    }
+    for query in [
+        "MATCH (a:R) SET a.meta.seen = 1, a.q = 1",
+        "MATCH (a:R) SET a.meta.seen = 1, a:S",
+        "MATCH (a:R) SET a += {q: 1}",
+        "MATCH (a:R) SET a.meta.seen = 1 REMOVE a.q",
     ] {
         assert_eq!(columns(query), None, "{query}");
     }

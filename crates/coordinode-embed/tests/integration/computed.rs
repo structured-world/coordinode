@@ -245,7 +245,34 @@ fn computed_with_missing_anchor_returns_null() {
     );
 }
 
-// ── COMPUTED in traversal target ──────────────────────────────────
+/// A computed property is evaluated from its anchor in a statement that
+/// changes the node below another property and names no anchor.
+/// Bug prevented: the scan of such a statement reads only what it names, and
+/// the computed property is NULL for want of the anchor.
+#[test]
+fn computed_beside_a_change_below_a_property_has_its_anchor() {
+    let (mut db, _dir) = open_db();
+    setup_memory_schema(&mut db);
+    let now_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_micros() as i64;
+    db.execute_cypher(&format!(
+        "CREATE (m:Memory {{content: 'note', created_at: {now_us}}})"
+    ))
+    .expect("create");
+
+    let rows = db
+        .execute_cypher("MATCH (m:Memory) SET m.meta.seen = 1 RETURN m.relevance AS rel")
+        .expect("change");
+    assert_eq!(rows.len(), 1);
+    assert!(
+        matches!(rows[0].get("rel"), Some(Value::Float(f)) if *f > 0.99),
+        "{rows:?}"
+    );
+}
+
+// ── COMPUTED in traversal target──────────────────────────────────
 
 /// COMPUTED properties work on traversal target nodes (build_target_row).
 #[test]

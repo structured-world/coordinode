@@ -185,9 +185,14 @@ pub fn entries_prefix(generation: GenerationId) -> [u8; GENERATION_PREFIX_LEN] {
 /// Only entries of exactly this tuple carry it: the tuple is self-delimiting
 /// and every entry of one index has the same arity.
 pub fn entry_value_prefix(generation: GenerationId, tuple: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(GENERATION_PREFIX_LEN + tuple.len() + 17);
+    let mut out = Vec::with_capacity(entry_value_prefix_bytes(tuple));
     append_entry_value_prefix(&mut out, generation, tuple);
     out
+}
+
+/// What [`entry_value_prefix`] allocates for `tuple`.
+pub fn entry_value_prefix_bytes(tuple: &[u8]) -> usize {
+    GENERATION_PREFIX_LEN + tuple.len() + 17
 }
 
 /// [`entry_value_prefix`] appended to `out`.

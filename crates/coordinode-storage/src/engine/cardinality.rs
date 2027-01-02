@@ -21,19 +21,24 @@
 
 use std::borrow::Cow;
 
+use coordinode_core::budget::{BatchedWork, MemoryCharge, QueryBudget, tree_bytes};
 use coordinode_core::graph::cardinality::{
-    CardinalityDescriptor, CardinalityMeasure, CardinalityProfile, IncidentCount, IncidentInstance,
-    InstanceKey, PairInstances, encode_cardinality_profile_key,
+    CardinalityDescriptor, CardinalityMeasure, CardinalityProfile, IdentityShape, IncidentCount,
+    IncidentInstance, InstanceKey, PairChange, encode_cardinality_profile_key,
 };
 use coordinode_core::graph::edge::{
-    AdjDirection, PostingList, adj_key_prefix, edgeprop_key_type, encode_adj_key_forward,
-    encode_adj_key_reverse, split_adj_key, split_discriminated_edgeprop_key,
-    temporal_edgeprop_pair_prefix,
+    AdjDirection, PostingList, adj_key_prefix, decode_edge_type_name, edge_type_in_key,
+    edge_type_key_len, encode_adj_key_forward, encode_adj_key_reverse, split_adj_key,
+    split_discriminated_edgeprop_key, temporal_edgeprop_pair_prefix,
 };
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::txn::invariant::{Claim, ClaimPredicate, ClaimScope, CountTrend, Direction};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::engine::claims::evaluate::edge_type::{Definition, staged_records};
+use crate::engine::claims::evaluate::{
+    PaidPosting, committed_posting, count_visited, grown_bytes, make_room, posting,
+};
 use crate::engine::core::StorageEngine;
 use crate::engine::partition::Partition;
 use crate::engine::transaction::{AdjOp, Transaction};
@@ -46,29 +51,60 @@ pub type StagedAdj<'a> = &'a [(Vec<u8>, AdjOp)];
 /// order within each partition.
 pub type StagedPoints<'a> = &'a crate::engine::transaction::WriteBuffer;
 
+/// The changes one commit makes to the kept counts, by the key of each.
+pub(crate) type CountChanges = FxHashMap<Vec<u8>, i64>;
+
 /// One ordered pair of a counted type.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct CountedPair {
-    edge_type: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CountedPair {
+    /// The place of its type among [`CommitCounts::types`].
+    counted: usize,
     source: NodeId,
     target: NodeId,
 }
 
-/// What one commit counts: the profiles of the counted types it writes, the
-/// pairs of those types it changes, and the postings it drops whole with
-/// the members they held when it planned.
-#[derive(Debug, Default)]
-pub(crate) struct CommitCounts {
-    profiles: FxHashMap<String, CardinalityProfile>,
-    /// Each pair with whether the staged writes may add to it and may take
-    /// from it.
-    pairs: std::collections::BTreeMap<CountedPair, Movement>,
-    dropped: Vec<(Vec<u8>, PostingList)>,
+/// The most a key takes beside the edge type it names, whichever family it is
+/// of: its prefix, its separators, two nodes and a revision.
+const KEY_FRAME: usize = 64;
+
+/// The most bytes a key naming `edge_type` takes.
+fn key_room(edge_type: &str) -> u64 {
+    (edge_type_key_len(edge_type) + KEY_FRAME) as u64
+}
+
+/// What one commit counts: the counted types it writes, the pairs of those
+/// types it changes, the postings it writes whole with the members they held
+/// when it planned, and the changes to the counts that follow. All of it
+/// grows with the write, is paid for while it is held, and ends with the
+/// attempt, landed or refused.
+#[derive(Debug)]
+pub(crate) struct CommitCounts<'b> {
+    /// Each counted type and its profile, in the order of the names.
+    types: Vec<(String, CardinalityProfile)>,
+    pairs: std::collections::BTreeMap<CountedPair, PairWrites>,
+    replaced: Vec<Replaced<'b>>,
+    /// Empty until they are [derived](Self::derive_changes).
+    changes: CountChanges,
+    /// Pays for the nodes of `pairs`.
+    nodes: Option<MemoryCharge<'b>>,
+    /// Pays for `types`, for the places and the keys of `replaced`, and for
+    /// `changes`.
+    paid: Option<MemoryCharge<'b>>,
+}
+
+/// A posting a commit writes whole or drops.
+#[derive(Debug)]
+struct Replaced<'b> {
+    key: Vec<u8>,
+    /// The members it held when the commit planned.
+    held: PostingList,
+    /// Pays for the members.
+    _paid: Option<MemoryCharge<'b>>,
 }
 
 /// Whether staged writes may add to something counted and may take from it.
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct Movement {
+struct Movement {
     grows: bool,
     shrinks: bool,
 }
@@ -79,25 +115,45 @@ impl Movement {
     }
 }
 
-impl CommitCounts {
+/// What the staged writes do to one pair.
+#[derive(Debug, Default, Clone, Copy)]
+struct PairWrites {
+    movement: Movement,
+    /// Whether the last operand staged on the source's posting for the pair
+    /// leaves it adjacent; `None` when none was.
+    outgoing: Option<bool>,
+    /// The same on the target's posting.
+    incoming: Option<bool>,
+}
+
+impl<'b> CommitCounts<'b> {
+    /// The place of `edge_type` among the counted types.
+    fn counted(&self, edge_type: &str) -> Option<usize> {
+        self.types
+            .binary_search_by(|(name, _)| name.as_str().cmp(edge_type))
+            .ok()
+    }
+
+    /// Note a staged write of `pair` that may add to it if it `grows` and
+    /// take from it if it `shrinks`: all that was noted of the pair so far.
     fn note(
         &mut self,
-        edge_type: &str,
-        source: NodeId,
-        target: NodeId,
+        pair: CountedPair,
         grows: bool,
         shrinks: bool,
-    ) {
-        let movement = self
-            .pairs
-            .entry(CountedPair {
-                edge_type: edge_type.to_string(),
-                source,
-                target,
-            })
-            .or_default();
-        movement.grows |= grows;
-        movement.shrinks |= shrinks;
+    ) -> StorageResult<&mut PairWrites> {
+        if let Some(paid) = &mut self.nodes {
+            // The most nodes one pair more can come to, so no lookup is
+            // needed to tell whether this one is.
+            let most = tree_bytes::<CountedPair, PairWrites>(self.pairs.len() + 1);
+            if most > paid.bytes() {
+                paid.grow(most - paid.bytes())?;
+            }
+        }
+        let writes = self.pairs.entry(pair).or_default();
+        writes.movement.grows |= grows;
+        writes.movement.shrinks |= shrinks;
+        Ok(writes)
     }
 
     /// Whether the commit changes nothing that is counted.
@@ -105,40 +161,51 @@ impl CommitCounts {
         self.pairs.is_empty()
     }
 
-    /// The claims that keep another count of the same pairs out while this
-    /// one is decided, and keep the postings it drops from changing under it.
-    pub(crate) fn claims(&self, schema_generation: u64) -> Vec<Claim> {
-        let mut claims: Vec<Claim> = self
+    /// How many [`claims`](Self::claims) there are, and the bytes of the
+    /// names they own.
+    pub(crate) fn claims_room(&self) -> (usize, usize) {
+        let of_pairs = self
             .pairs
-            .iter()
-            .map(|(pair, movement)| {
-                Claim::new(
-                    ClaimScope::Pair {
-                        source: pair.source,
-                        target: pair.target,
-                        edge_type: pair.edge_type.clone(),
-                    },
-                    ClaimPredicate::PairCounted {
-                        trend: movement.trend(),
-                    },
-                    schema_generation,
-                )
-            })
-            .collect();
-        for (key, _) in &self.dropped {
-            if let Some((edge_type, direction, node)) = adj_parts(key) {
-                claims.push(Claim::new(
-                    ClaimScope::Incident {
-                        node,
-                        edge_type: edge_type.into_owned(),
-                        direction,
-                    },
-                    ClaimPredicate::IncidentSetComplete,
-                    schema_generation,
-                ));
-            }
-        }
-        claims
+            .keys()
+            .map(|pair| self.types[pair.counted].0.len());
+        // A name in a key is never shorter than the name itself.
+        let of_postings = self.replaced.iter().map(|posting| posting.key.len());
+        (
+            self.pairs.len() + self.replaced.len(),
+            of_pairs.chain(of_postings).sum(),
+        )
+    }
+
+    /// The claims that keep another count of the same pairs out while this
+    /// one is decided, and keep the postings it writes whole from changing
+    /// under it.
+    pub(crate) fn claims(&self, schema_generation: u64) -> impl Iterator<Item = Claim> + '_ {
+        let of_pairs = self.pairs.iter().map(move |(pair, writes)| {
+            Claim::new(
+                ClaimScope::Pair {
+                    source: pair.source,
+                    target: pair.target,
+                    edge_type: self.types[pair.counted].0.clone(),
+                },
+                ClaimPredicate::PairCounted {
+                    trend: writes.movement.trend(),
+                },
+                schema_generation,
+            )
+        });
+        let of_postings = self.replaced.iter().filter_map(move |posting| {
+            let (edge_type, direction, node) = adj_parts(&posting.key)?;
+            Some(Claim::new(
+                ClaimScope::Incident {
+                    node,
+                    edge_type: edge_type.into_owned(),
+                    direction,
+                },
+                ClaimPredicate::IncidentSetComplete,
+                schema_generation,
+            ))
+        });
+        of_pairs.chain(of_postings)
     }
 }
 
@@ -163,132 +230,216 @@ fn pair_of(direction: Direction, node: NodeId, member: u64) -> (NodeId, NodeId) 
 }
 
 /// Edge type `edge_type`'s profile as committed now; `None` when it
-/// declares no constraint.
-pub(crate) fn load_profile(
+/// declares no constraint. `paid` pays for it before it is decoded; the key
+/// it is read by is the caller's to pay.
+fn load_profile(
     engine: &StorageEngine,
     edge_type: &str,
+    paid: Option<&mut MemoryCharge<'_>>,
 ) -> StorageResult<Option<CardinalityProfile>> {
     let key = encode_cardinality_profile_key(edge_type);
-    let Some(bytes) = engine.get(Partition::Schema, &key)? else {
-        return Ok(None);
-    };
     // A profile that does not decode would leave its counts unkept while
     // the constraint still stands; it is reported, never skipped.
-    CardinalityProfile::from_msgpack(&bytes)
-        .map(Some)
-        .map_err(|e| StorageError::UnreadableCatalog {
-            kind: "edge type cardinality profile",
-            key: crate::error::printable_key(&key),
-            detail: e.to_string(),
-        })
-}
-
-fn decode_posting(key: &[u8], bytes: &[u8]) -> StorageResult<PostingList> {
-    PostingList::from_bytes(bytes).map_err(|e| {
-        StorageError::Serialization(format!(
-            "adjacency posting {}: {e}",
-            crate::error::printable_key(key)
-        ))
-    })
-}
-
-/// The adjacency posting at `key` as committed now.
-fn committed_posting(engine: &StorageEngine, key: &[u8]) -> StorageResult<PostingList> {
-    match engine.get(Partition::Adj, key)? {
-        Some(bytes) => decode_posting(key, &bytes),
-        None => Ok(PostingList::new()),
-    }
+    let unreadable = |e: rmp_serde::decode::Error| StorageError::UnreadableCatalog {
+        kind: "edge type cardinality profile",
+        key: crate::error::printable_key(&key),
+        detail: e.to_string(),
+    };
+    engine.with_latest_value(Partition::Schema, &key, |stored| {
+        let Some(bytes) = stored else {
+            return Ok(None);
+        };
+        if let Some(paid) = paid {
+            paid.grow(CardinalityProfile::decode_bound(bytes).map_err(unreadable)? as u64)?;
+        }
+        CardinalityProfile::from_msgpack(bytes)
+            .map(Some)
+            .map_err(unreadable)
+    })?
 }
 
 /// The adjacency posting at `key` as the attempt leaves it: the committed
 /// posting, replaced or dropped by a staged point write, then the staged
 /// operands in order. The commit applies them in that order, point writes
-/// before operands, so this is the state it produces.
-pub(crate) fn post_posting(
+/// before operands, so this is the state it produces. `budget` pays for it.
+pub(crate) fn post_posting<'b>(
     engine: &StorageEngine,
     key: &[u8],
     staged: StagedAdj<'_>,
     staged_points: StagedPoints<'_>,
-) -> StorageResult<PostingList> {
-    let mut plist = match staged_points.get(&(Partition::Adj, key.to_vec())) {
-        Some(Some(bytes)) => decode_posting(key, bytes)?,
-        Some(None) => PostingList::new(),
-        None => committed_posting(engine, key)?,
+    budget: Option<&'b QueryBudget>,
+) -> StorageResult<PaidPosting<'b>> {
+    let (paid, mut plist) = match staged_points.get(&(Partition::Adj, key.to_vec())) {
+        Some(written) => posting(key, written.as_deref(), budget)?,
+        None => committed_posting(engine, key, budget)?,
     };
+    let mut paid = paid.or_else(|| budget.map(QueryBudget::empty_charge));
+    let mut visited = budget.map(BatchedWork::new);
     for (staged_key, op) in staged {
+        count_visited(&mut visited)?;
         if staged_key.as_slice() != key {
             continue;
         }
-        match op {
-            AdjOp::Add(uid) => {
+        match (op, &mut paid) {
+            (AdjOp::Add(uid), Some(paid)) => {
+                plist.insert_charged(*uid, paid)?;
+            }
+            (AdjOp::Add(uid), None) => {
                 plist.insert(*uid);
             }
-            AdjOp::Remove(uid) => {
+            (AdjOp::Remove(uid), _) => {
                 plist.remove(*uid);
             }
         }
     }
-    Ok(plist)
+    hand_over(visited)?;
+    Ok((paid, plist))
 }
 
+/// Hand the rest of what a walk `visited` to its budget as it ends.
+fn hand_over(visited: Option<BatchedWork<'_>>) -> StorageResult<()> {
+    if let Some(visited) = visited {
+        visited.hand_over()?;
+    }
+    Ok(())
+}
+
+/// An edge type a staged write names.
+#[derive(Debug)]
+pub(crate) struct TouchedType<'k> {
+    /// The name as the key holds it.
+    in_key: &'k [u8],
+    /// The name, its own only when the key has something of it escaped.
+    pub(crate) name: Cow<'k, str>,
+}
+
+impl AsRef<str> for TouchedType<'_> {
+    fn as_ref(&self) -> &str {
+        &self.name
+    }
+}
+
+/// As many types as are looked through one after another.
+const FEW_TYPES: usize = 8;
+
 /// The edge types a commit's staged writes touch, each once, in the order
-/// first touched. A commit usually writes one or two types, so a short list
-/// beats a set.
-pub(crate) fn touched_types<'k>(
+/// first touched.
+#[derive(Debug)]
+pub(crate) struct TouchedTypes<'k, 'b> {
+    pub(crate) list: Vec<TouchedType<'k>>,
+    /// Pays for the list and the names it owns, and for one key at a time
+    /// naming any of them: what a definition or a profile is looked up by.
+    _paid: Option<MemoryCharge<'b>>,
+}
+
+/// The edge types the `staged` operands and `staged_points` name, `budget`
+/// paying for the list and counting each write looked at. A commit usually
+/// writes one or two types, which a short list finds best; past
+/// [`FEW_TYPES`] they are found by a set.
+pub(crate) fn touched_types<'k, 'b>(
     staged: StagedAdj<'k>,
     staged_points: StagedPoints<'k>,
-) -> Vec<Cow<'k, str>> {
-    let mut types: Vec<Cow<'k, str>> = Vec::new();
-    for (key, _) in staged {
-        if let Some((edge_type, _, _)) = adj_parts(key)
-            && !types.contains(&edge_type)
-        {
-            types.push(edge_type);
-        }
-    }
-    for (part, key) in staged_points.keys() {
-        let edge_type = match part {
-            Partition::Adj => adj_parts(key).map(|(t, _, _)| t),
-            // A record of any shape: a plain relationship's properties are
-            // written under a definition as an instance is.
-            Partition::EdgeProp => edgeprop_key_type(key),
-            _ => None,
+    budget: Option<&'b QueryBudget>,
+) -> StorageResult<TouchedTypes<'k, 'b>> {
+    let mut list: Vec<TouchedType<'k>> = Vec::new();
+    let mut paid = budget.map(QueryBudget::empty_charge);
+    let mut found_paid = budget.map(QueryBudget::empty_charge);
+    // The names of `list`, once there are more than a few.
+    let mut found: FxHashSet<&'k [u8]> = FxHashSet::default();
+    let mut visited = budget.map(BatchedWork::new);
+    let mut longest = 0;
+    // A record of any shape: a plain relationship's properties are written
+    // under a definition as an instance is. The writes of other partitions are
+    // not walked past.
+    let points = [Partition::Adj, Partition::EdgeProp]
+        .into_iter()
+        .flat_map(|of| {
+            staged_points
+                .range((of, Vec::new())..)
+                .take_while(move |((part, _), _)| *part == of)
+                .map(|((_, key), _)| key)
+        });
+    for key in staged.iter().map(|(key, _)| key).chain(points) {
+        count_visited(&mut visited)?;
+        let Some(in_key) = edge_type_in_key(key) else {
+            continue;
         };
-        if let Some(edge_type) = edge_type
-            && !types.contains(&edge_type)
-        {
-            types.push(edge_type);
+        let known = if found.is_empty() {
+            list.iter().any(|known| known.in_key == in_key)
+        } else {
+            found.contains(in_key)
+        };
+        if known {
+            continue;
+        }
+        make_room(&mut list, &mut paid)?;
+        if let Some(paid) = &mut paid {
+            let lookup = longest.max(in_key.len() + KEY_FRAME);
+            paid.grow((in_key.len() + lookup - longest) as u64)?;
+            longest = lookup;
+        }
+        let name = decode_edge_type_name(in_key);
+        if let (None | Some(Cow::Borrowed(_)), Some(paid)) = (&name, &mut paid) {
+            paid.shrink(in_key.len() as u64);
+        }
+        let Some(name) = name else {
+            continue;
+        };
+        list.push(TouchedType { in_key, name });
+        if list.len() > FEW_TYPES {
+            // The first time, all of them; one more after that.
+            let unfound = &list[found.len()..];
+            if let Some(paid) = &mut found_paid {
+                paid.grow(unfound.len() as u64 * grown_bytes::<&[u8]>())?;
+            }
+            found.extend(unfound.iter().map(|touched| touched.in_key));
         }
     }
-    types
+    hand_over(visited)?;
+    Ok(TouchedTypes { list, _paid: paid })
 }
 
 /// Note in `counts` a posting of a counted type written whole (`value`) or
 /// dropped (`None`) at `key`: it changes every pair it held and every pair it
 /// now holds. A drop only takes; a posting written whole may do either.
-fn note_posting_write(
+/// `budget` pays for what `counts` keeps of it, and each member is one more
+/// `visited`.
+fn note_posting_write<'b>(
     engine: &StorageEngine,
-    counts: &mut CommitCounts,
+    counts: &mut CommitCounts<'b>,
     key: &[u8],
     value: Option<&[u8]>,
+    visited: &mut Option<BatchedWork<'b>>,
+    budget: Option<&'b QueryBudget>,
 ) -> StorageResult<()> {
     let Some((edge_type, direction, node)) = adj_parts(key) else {
         return Ok(());
     };
-    if !counts.profiles.contains_key(&*edge_type) {
+    let Some(counted) = counts.counted(&edge_type) else {
         return Ok(());
-    }
-    let held = committed_posting(engine, key)?;
-    let written = match value {
-        Some(bytes) => decode_posting(key, bytes)?,
-        None => PostingList::new(),
     };
+    let (paid, held) = committed_posting(engine, key, budget)?;
+    let (_written_paid, written) = posting(key, value, budget)?;
     let grows = value.is_some();
     for member in held.iter().chain(written.iter()) {
+        count_visited(visited)?;
         let (source, target) = pair_of(direction, node, member);
-        counts.note(&edge_type, source, target, grows, true);
+        let pair = CountedPair {
+            counted,
+            source,
+            target,
+        };
+        counts.note(pair, grows, true)?;
     }
-    counts.dropped.push((key.to_vec(), held));
+    make_room(&mut counts.replaced, &mut counts.paid)?;
+    if let Some(paid) = &mut counts.paid {
+        paid.grow(key.len() as u64)?;
+    }
+    counts.replaced.push(Replaced {
+        key: key.to_vec(),
+        held,
+        _paid: paid,
+    });
     Ok(())
 }
 
@@ -296,57 +447,97 @@ fn note_posting_write(
 /// touch, `types` being the [`touched_types`] of them. One schema read per
 /// type; a commit writing only unconstrained types finds no profile and plans
 /// nothing.
-pub(crate) fn plan(
+///
+/// `budget` pays for what the plan holds, and ends a walk over a large write.
+pub(crate) fn plan<'b>(
     engine: &StorageEngine,
-    types: &[Cow<'_, str>],
+    types: &TouchedTypes<'_, '_>,
     staged: StagedAdj<'_>,
     staged_points: StagedPoints<'_>,
-) -> StorageResult<CommitCounts> {
-    let mut counts = CommitCounts::default();
-    for edge_type in types {
-        if let Some(profile) = load_profile(engine, edge_type)? {
-            counts.profiles.insert(edge_type.to_string(), profile);
+    budget: Option<&'b QueryBudget>,
+) -> StorageResult<CommitCounts<'b>> {
+    let mut counts = CommitCounts {
+        types: Vec::new(),
+        pairs: std::collections::BTreeMap::new(),
+        replaced: Vec::new(),
+        changes: FxHashMap::default(),
+        nodes: budget.map(QueryBudget::empty_charge),
+        paid: budget.map(QueryBudget::empty_charge),
+    };
+    for edge_type in types.list.iter().map(AsRef::as_ref) {
+        let Some(profile) = load_profile(engine, edge_type, counts.paid.as_mut())? else {
+            continue;
+        };
+        make_room(&mut counts.types, &mut counts.paid)?;
+        if let Some(paid) = &mut counts.paid {
+            paid.grow(edge_type.len() as u64)?;
         }
+        counts.types.push((edge_type.to_string(), profile));
     }
-    if counts.profiles.is_empty() {
+    if counts.types.is_empty() {
         return Ok(counts);
     }
+    counts.types.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
 
+    let mut visited = budget.map(BatchedWork::new);
     for (key, op) in staged {
+        count_visited(&mut visited)?;
         let Some((edge_type, direction, node)) = adj_parts(key) else {
             continue;
         };
-        if !counts.profiles.contains_key(&*edge_type) {
+        let Some(counted) = counts.counted(&edge_type) else {
             continue;
-        }
+        };
         let (member, grows) = match op {
             AdjOp::Add(uid) => (*uid, true),
             AdjOp::Remove(uid) => (*uid, false),
         };
         let (source, target) = pair_of(direction, node, member);
-        counts.note(&edge_type, source, target, grows, !grows);
+        let pair = CountedPair {
+            counted,
+            source,
+            target,
+        };
+        let writes = counts.note(pair, grows, !grows)?;
+        // They apply in the order they were staged: the last one decides.
+        match direction {
+            Direction::Outgoing => writes.outgoing = Some(grows),
+            Direction::Incoming => writes.incoming = Some(grows),
+        }
     }
     for ((part, key), value) in staged_points {
+        count_visited(&mut visited)?;
         match part {
-            Partition::Adj => note_posting_write(engine, &mut counts, key, value.as_deref())?,
+            Partition::Adj => note_posting_write(
+                engine,
+                &mut counts,
+                key,
+                value.as_deref(),
+                &mut visited,
+                budget,
+            )?,
             Partition::EdgeProp => {
                 let Some((edge_type, source, target, _)) = split_discriminated_edgeprop_key(key)
                 else {
                     continue;
                 };
-                if counts
-                    .profiles
-                    .get(&*edge_type)
-                    .is_some_and(|profile| profile.discriminated)
+                if let Some(counted) = counts.counted(&edge_type)
+                    && counts.types[counted].1.discriminated
                 {
                     // An instance written may be new or an upsert; one
                     // deleted may be the pair's last.
-                    counts.note(&edge_type, source, target, value.is_some(), value.is_none());
+                    let pair = CountedPair {
+                        counted,
+                        source,
+                        target,
+                    };
+                    counts.note(pair, value.is_some(), value.is_none())?;
                 }
             }
             _ => {}
         }
     }
+    hand_over(visited)?;
     Ok(counts)
 }
 
@@ -423,182 +614,204 @@ pub(crate) fn scope_trend(
 /// gathers edges, and its posting is the long one, a merge chain a read
 /// would have to fold on every commit that touches it. With both directions
 /// declared the target's reverse posting is read. The committed posting is
-/// read once and the staged writes applied to it, as the commit applies
-/// them.
+/// read once, and the last of the staged `writes` decides what is left, as
+/// the commit applies them. `budget` pays for each posting while it is read.
 fn pair_membership(
     engine: &StorageEngine,
-    profile: &CardinalityProfile,
-    pair: &CountedPair,
-    staged: StagedAdj<'_>,
+    (edge_type, profile): (&str, &CardinalityProfile),
+    pair: CountedPair,
+    writes: PairWrites,
     staged_points: StagedPoints<'_>,
+    budget: Option<&QueryBudget>,
 ) -> StorageResult<(bool, bool)> {
     let counts_target_only = profile
         .descriptors
         .iter()
         .all(|d| d.direction == Direction::Incoming);
-    let (key, member) = if counts_target_only {
-        (
-            encode_adj_key_forward(&pair.edge_type, pair.source),
-            pair.target,
-        )
+    let (key, member, last) = if counts_target_only {
+        let key = encode_adj_key_forward(edge_type, pair.source);
+        (key, pair.target.as_raw(), writes.outgoing)
     } else {
-        (
-            encode_adj_key_reverse(&pair.edge_type, pair.target),
-            pair.source,
-        )
+        let key = encode_adj_key_reverse(edge_type, pair.target);
+        (key, pair.source.as_raw(), writes.incoming)
     };
-    let committed = committed_posting(engine, &key)?;
-    let before = committed.contains(member.as_raw());
-    let mut after = match staged_points.get(&(Partition::Adj, key.clone())) {
-        Some(Some(bytes)) => decode_posting(&key, bytes)?.contains(member.as_raw()),
-        Some(None) => false,
+    let (paid, committed) = committed_posting(engine, &key, budget)?;
+    let before = committed.contains(member);
+    drop((committed, paid));
+    if let Some(after) = last {
+        return Ok((before, after));
+    }
+    let at = (Partition::Adj, key);
+    let after = match staged_points.get(&at) {
+        Some(written) => {
+            let (_paid, written) = posting(&at.1, written.as_deref(), budget)?;
+            written.contains(member)
+        }
         None => before,
     };
-    for (staged_key, op) in staged {
-        if staged_key.as_slice() != key.as_slice() {
-            continue;
-        }
-        match op {
-            AdjOp::Add(uid) if *uid == member.as_raw() => after = true,
-            AdjOp::Remove(uid) if *uid == member.as_raw() => after = false,
-            _ => {}
-        }
-    }
     Ok((before, after))
 }
 
-/// The instance identities of a discriminated pair under `prefix`, as
-/// committed now and as the attempt leaves them.
+/// How many instances the discriminated pair whose entries stand under
+/// `prefix` has, committed now and as the attempt leaves it. The stored
+/// entries and the staged ones are in the order of their keys, so they are
+/// walked beside each other and nothing of them is kept; each is one more
+/// `visited`.
 fn pair_entries(
     engine: &StorageEngine,
     prefix: &[u8],
     staged_points: StagedPoints<'_>,
-) -> StorageResult<(Vec<InstanceKey>, Vec<InstanceKey>)> {
-    let mut committed = Vec::new();
+    visited: &mut Option<BatchedWork<'_>>,
+) -> StorageResult<PairChange> {
+    let mut change = PairChange::default();
+    let mut written = staged_records(staged_points, prefix).peekable();
     for guard in engine.prefix_scan(Partition::EdgeProp, prefix)? {
+        count_visited(visited)?;
         // A row that cannot be read is not a row that is absent.
         let key = guard.key()?;
-        committed.push(key[prefix.len()..].to_vec());
-    }
-    let mut after: Vec<InstanceKey> = committed
-        .iter()
-        .filter(|suffix| {
-            let mut full = prefix.to_vec();
-            full.extend_from_slice(suffix);
-            !matches!(staged_points.get(&(Partition::EdgeProp, full)), Some(None))
-        })
-        .cloned()
-        .collect();
-    for ((part, key), value) in staged_points {
-        if *part == Partition::EdgeProp && value.is_some() && key.starts_with(prefix) {
-            after.push(key[prefix.len()..].to_vec());
+        while let Some((_, value)) = written.next_if(|(staged, _)| *staged < &*key) {
+            count_visited(visited)?;
+            change.note(false, value.is_some());
         }
+        let kept = match written.next_if(|(staged, _)| *staged == &*key) {
+            Some((_, value)) => value.is_some(),
+            None => true,
+        };
+        change.note(true, kept);
     }
-    Ok((committed, after))
+    for (_, value) in written {
+        count_visited(visited)?;
+        change.note(false, value.is_some());
+    }
+    Ok(change)
 }
 
-/// The pair's instances on one side, from its adjacency on that side and,
-/// for a discriminated type, its entries. An adjacent discriminated pair
-/// with no entry, or entries with no adjacency, is evidence missing: no
-/// count is derived from it.
-fn instances(
-    adjacent: bool,
-    discriminated: bool,
-    entries: &[InstanceKey],
-) -> Result<PairInstances, ()> {
-    if !discriminated {
-        return Ok(if adjacent {
-            PairInstances::from_keys([InstanceKey::new()])
-        } else {
-            PairInstances::default()
-        });
-    }
-    if adjacent == entries.is_empty() {
-        return Err(());
-    }
-    Ok(PairInstances::from_keys(entries.iter().cloned()))
-}
+/// The most keys naming one edge type that are held at once while a pair of it
+/// is counted: the prefix its instances stand under, the copy the staged ones
+/// are looked up from, and the key of a count.
+const PAIR_KEYS: u64 = 3;
 
-/// The count changes the commit stages, keyed by counter, against the pairs'
-/// state now. Called once the commit's claims are reserved, so no other
-/// count of these pairs can land in between; `Err` carries why a pair cannot
-/// be counted, and the commit is refused for it.
-pub(crate) fn deltas(
-    engine: &StorageEngine,
-    counts: &CommitCounts,
-    staged: StagedAdj<'_>,
-    staged_points: StagedPoints<'_>,
-) -> StorageResult<Result<FxHashMap<Vec<u8>, i64>, String>> {
-    for (key, held) in &counts.dropped {
-        if committed_posting(engine, key)?.as_slice() != held.as_slice() {
-            return Ok(Err(format!(
-                "the adjacency {} changed while this commit was dropping it",
-                crate::error::printable_key(key)
-            )));
-        }
-    }
+impl<'b> CommitCounts<'b> {
+    /// Derive the changes to the counts from the pairs' state now. Called once
+    /// the commit's claims are reserved, so no other count of these pairs can
+    /// land in between; `Err` carries why a pair cannot be counted, and the
+    /// commit is refused for it. `budget` ends a count of many instances and
+    /// pays for what it makes, before it is made.
+    pub(crate) fn derive_changes(
+        &mut self,
+        engine: &StorageEngine,
+        staged_points: StagedPoints<'_>,
+        budget: Option<&'b QueryBudget>,
+    ) -> StorageResult<Result<(), String>> {
+        /// What each change takes in the table of them beside its key.
+        const SLOT: u64 = grown_bytes::<(Vec<u8>, i64)>();
 
-    let mut out: FxHashMap<Vec<u8>, i64> = FxHashMap::default();
-    for pair in counts.pairs.keys() {
-        let Some(profile) = counts.profiles.get(&pair.edge_type) else {
-            continue;
-        };
-        let entries = if profile.discriminated {
-            let prefix = temporal_edgeprop_pair_prefix(&pair.edge_type, pair.source, pair.target);
-            Some(pair_entries(engine, &prefix, staged_points)?)
-        } else {
-            None
-        };
-        let (before, after) = pair_membership(engine, profile, pair, staged, staged_points)?;
-        let (committed, staged_after) = match &entries {
-            Some((c, a)) => (c.as_slice(), a.as_slice()),
-            None => (&[][..], &[][..]),
-        };
-        let (Ok(was), Ok(will)) = (
-            instances(before, profile.discriminated, committed),
-            instances(after, profile.discriminated, staged_after),
-        ) else {
-            return Ok(Err(format!(
-                "the {} pair {} -> {} has adjacency and instances that disagree, so \
-                 its count cannot be derived",
-                pair.edge_type,
-                pair.source.as_raw(),
-                pair.target.as_raw()
-            )));
-        };
-        let transition = was.transition_to(&will);
-        for descriptor in &profile.descriptors {
-            let delta = transition.delta(descriptor.measure);
-            if delta == 0 {
-                continue;
-            }
-            let node = match descriptor.direction {
-                Direction::Outgoing => pair.source,
-                Direction::Incoming => pair.target,
-            };
-            let entry = out.entry(descriptor.counter_key(node)).or_insert(0);
-            let Some(sum) = entry.checked_add(delta) else {
+        for replaced in &self.replaced {
+            let (_paid, now) = committed_posting(engine, &replaced.key, budget)?;
+            if now.as_slice() != replaced.held.as_slice() {
                 return Ok(Err(format!(
-                    "the change to the {} count of node {} leaves the counter's range",
-                    pair.edge_type,
-                    node.as_raw()
+                    "the adjacency {} changed while this commit was dropping it",
+                    crate::error::printable_key(&replaced.key)
                 )));
-            };
-            *entry = sum;
+            }
         }
+
+        // The keys of every pair are made in this one after another.
+        let longest = self.types.iter().map(|(name, _)| key_room(name)).max();
+        let _keys = paid(budget, PAIR_KEYS * longest.unwrap_or(0))?;
+        let mut key = Vec::new();
+        let mut visited = budget.map(BatchedWork::new);
+        for (&pair, &writes) in &self.pairs {
+            count_visited(&mut visited)?;
+            let (edge_type, profile) = &self.types[pair.counted];
+            let (before, after) = pair_membership(
+                engine,
+                (edge_type, profile),
+                pair,
+                writes,
+                staged_points,
+                budget,
+            )?;
+            let change = if profile.discriminated {
+                let prefix = temporal_edgeprop_pair_prefix(edge_type, pair.source, pair.target);
+                pair_entries(engine, &prefix, staged_points, &mut visited)?
+            } else {
+                // The pair's adjacency is its one instance.
+                let mut change = PairChange::default();
+                change.note(before, after);
+                change
+            };
+            // An adjacent pair with no instance, or instances with no
+            // adjacency, is evidence missing: no count is derived from it.
+            if before != (change.before > 0) || after != (change.after > 0) {
+                return Ok(Err(format!(
+                    "the {edge_type} pair {} -> {} has adjacency and instances that disagree, so \
+                     its count cannot be derived",
+                    pair.source.as_raw(),
+                    pair.target.as_raw()
+                )));
+            }
+            for descriptor in &profile.descriptors {
+                let delta = change.delta(descriptor.measure);
+                if delta == 0 {
+                    continue;
+                }
+                let node = match descriptor.direction {
+                    Direction::Outgoing => pair.source,
+                    Direction::Incoming => pair.target,
+                };
+                key.clear();
+                // Exactly, once for the longest name of the commit: a buffer
+                // that doubled would take more than is paid for.
+                key.reserve_exact(edge_type_key_len(edge_type) + KEY_FRAME);
+                descriptor.write_counter_key(node, &mut key);
+                let Some(changed) = self.changes.get_mut(&key) else {
+                    if let Some(paid) = &mut self.paid {
+                        paid.grow(SLOT + key.len() as u64)?;
+                    }
+                    self.changes.insert(key.clone(), delta);
+                    continue;
+                };
+                let Some(sum) = changed.checked_add(delta) else {
+                    return Ok(Err(format!(
+                        "the change to the {edge_type} count of node {} leaves the counter's range",
+                        node.as_raw()
+                    )));
+                };
+                *changed = sum;
+            }
+        }
+        hand_over(visited)?;
+        Ok(Ok(()))
     }
-    Ok(Ok(out))
+
+    /// The changes derived so far.
+    pub(crate) fn changes(&self) -> &CountChanges {
+        &self.changes
+    }
+
+    /// The changes, for the unit that carries them; this goes on paying for
+    /// them.
+    pub(crate) fn take_changes(&mut self) -> CountChanges {
+        std::mem::take(&mut self.changes)
+    }
 }
 
-/// The descriptor kept for `edge_type` over `direction` and `measure`, and
-/// whether its counts are covered.
+/// `bytes` reserved from `budget`, given back when the charge is dropped.
+fn paid(budget: Option<&QueryBudget>, bytes: u64) -> StorageResult<Option<MemoryCharge<'_>>> {
+    Ok(budget.map(|budget| budget.reserve(bytes)).transpose()?)
+}
+
+/// The descriptor kept for `edge_type` over `direction` and `measure`, once
+/// its counts are covered, `paid` paying for the profile it is read from.
 fn covered_descriptor(
     engine: &StorageEngine,
     edge_type: &str,
     direction: Direction,
     measure: CardinalityMeasure,
+    paid: Option<&mut MemoryCharge<'_>>,
 ) -> StorageResult<Option<CardinalityDescriptor>> {
-    let Some(profile) = load_profile(engine, edge_type)? else {
+    let Some(profile) = load_profile(engine, edge_type, paid)? else {
         return Ok(None);
     };
     let Some(descriptor) = profile
@@ -619,6 +832,7 @@ fn covered_descriptor(
 
 /// The change the attempt stages to the covered count of `measure` over the
 /// scope of `node`; `None` when no covered count is kept for the scope.
+/// `budget` pays for the profile and the keys while they are read.
 pub(crate) fn kept_change(
     engine: &StorageEngine,
     node: NodeId,
@@ -626,8 +840,11 @@ pub(crate) fn kept_change(
     direction: Direction,
     measure: CardinalityMeasure,
     staged_counts: &FxHashMap<Vec<u8>, i64>,
+    budget: Option<&QueryBudget>,
 ) -> StorageResult<Option<i64>> {
-    let Some(descriptor) = covered_descriptor(engine, edge_type, direction, measure)? else {
+    let mut paid = paid(budget, key_room(edge_type))?;
+    let found = covered_descriptor(engine, edge_type, direction, measure, paid.as_mut())?;
+    let Some(descriptor) = found else {
         return Ok(None);
     };
     Ok(Some(
@@ -642,7 +859,8 @@ pub(crate) fn kept_change(
 /// the attempt leaves: the committed count plus the change it stages.
 /// `Ok(None)` when no covered count is kept for the scope, and the caller
 /// enumerates instead. A count below zero, or one the staged change carries
-/// out of range, is `Err`: it is corruption, never a count.
+/// out of range, is `Err`: it is corruption, never a count. `budget` pays for
+/// the profile and the keys while they are read.
 pub(crate) fn kept_count(
     engine: &StorageEngine,
     node: NodeId,
@@ -650,8 +868,11 @@ pub(crate) fn kept_count(
     direction: Direction,
     measure: CardinalityMeasure,
     staged_counts: &FxHashMap<Vec<u8>, i64>,
+    budget: Option<&QueryBudget>,
 ) -> StorageResult<Option<Result<u64, String>>> {
-    let Some(descriptor) = covered_descriptor(engine, edge_type, direction, measure)? else {
+    let mut paid = paid(budget, key_room(edge_type))?;
+    let found = covered_descriptor(engine, edge_type, direction, measure, paid.as_mut())?;
+    let Some(descriptor) = found else {
         return Ok(None);
     };
     let key = descriptor.counter_key(node);
@@ -687,7 +908,9 @@ pub(crate) fn kept_count(
 /// for a single-edge type and from the pair entries for a discriminated one.
 /// `None` when the scope cannot be counted exactly here: a temporal type,
 /// whose bound holds over valid time, or a discriminated pair that is
-/// adjacent with no identity behind it, which is evidence missing.
+/// adjacent with no identity behind it, which is evidence missing. `budget`
+/// pays for the neighbours and the definition, and ends a count of many
+/// instances.
 pub(crate) fn enumerated_count(
     engine: &StorageEngine,
     node: NodeId,
@@ -695,50 +918,43 @@ pub(crate) fn enumerated_count(
     direction: Direction,
     staged: StagedAdj<'_>,
     staged_points: StagedPoints<'_>,
+    budget: Option<&QueryBudget>,
 ) -> StorageResult<Option<IncidentCount>> {
-    use coordinode_core::graph::cardinality::IdentityShape;
-
+    // The scope's key, held to the end, beside those of a pair.
+    let _keys = paid(budget, (1 + PAIR_KEYS) * key_room(edge_type))?;
     let key = match direction {
         Direction::Outgoing => encode_adj_key_forward(edge_type, node),
         Direction::Incoming => encode_adj_key_reverse(edge_type, node),
     };
-    let neighbours = post_posting(engine, &key, staged, staged_points)?;
-    let schema = load_edge_type(engine, edge_type)?;
-    let shape = IdentityShape::of(schema.as_ref());
-    let mut found = Vec::with_capacity(neighbours.len());
-    for raw in neighbours.as_slice() {
-        let neighbour = NodeId::from_raw(*raw);
-        match shape {
-            IdentityShape::Temporal => return Ok(None),
-            IdentityShape::Single => found.push(IncidentInstance {
-                neighbour,
-                key: InstanceKey::new(),
-            }),
-            IdentityShape::Discriminated => {
-                let (source, target) = pair_of(direction, node, *raw);
+    let (_paid, neighbours) = post_posting(engine, &key, staged, staged_points, budget)?;
+    let definition = Definition::of(engine, None, edge_type, budget)?;
+    let shape = IdentityShape::of(definition.as_ref().map(|d| &d.schema));
+    let neighbouring = neighbours.len() as u64;
+    let instances = match shape {
+        IdentityShape::Temporal if neighbours.is_empty() => 0,
+        IdentityShape::Temporal => return Ok(None),
+        IdentityShape::Single => neighbouring,
+        IdentityShape::Discriminated => {
+            let mut visited = budget.map(BatchedWork::new);
+            let mut instances = 0;
+            for neighbour in neighbours.iter() {
+                count_visited(&mut visited)?;
+                let (source, target) = pair_of(direction, node, neighbour);
                 let prefix = temporal_edgeprop_pair_prefix(edge_type, source, target);
-                let (_, keys) = pair_entries(engine, &prefix, staged_points)?;
-                if keys.is_empty() {
+                let entries = pair_entries(engine, &prefix, staged_points, &mut visited)?;
+                if entries.after == 0 {
                     return Ok(None);
                 }
-                found.extend(
-                    keys.into_iter()
-                        .map(|key| IncidentInstance { neighbour, key }),
-                );
+                instances += entries.after;
             }
+            hand_over(visited)?;
+            instances
         }
-    }
-    Ok(Some(IncidentCount::of_set(found)))
-}
-
-/// Edge type `edge_type`'s committed definition. A type with no definition,
-/// or only the marker an edge write leaves, has none. A definition that does
-/// not decode is an error: guessing its shape would count by the wrong rule.
-pub(crate) fn load_edge_type(
-    engine: &StorageEngine,
-    edge_type: &str,
-) -> StorageResult<Option<coordinode_core::schema::definition::EdgeTypeSchema>> {
-    read_edge_type(engine, None, edge_type, decode_edge_type)
+    };
+    Ok(Some(IncidentCount {
+        instances,
+        neighbours: neighbouring,
+    }))
 }
 
 /// Decode the definition of an edge type stored at `key`.
@@ -853,7 +1069,7 @@ pub fn rebuild(
     descriptor: &CardinalityDescriptor,
 ) -> StorageResult<Rebuilt> {
     let engine = txn.engine();
-    let profile = load_profile(engine, &descriptor.edge_type)?;
+    let profile = load_profile(engine, &descriptor.edge_type, None)?;
     let discriminated = match &profile {
         Some(profile) if profile.descriptors.contains(descriptor) => profile.discriminated,
         _ => {
@@ -880,7 +1096,7 @@ pub fn rebuild(
                 crate::error::printable_key(&key)
             )));
         };
-        let members = decode_posting(&key, &value)?;
+        let (_, members) = posting(&key, Some(&value), None)?;
         let mut found = Vec::with_capacity(members.len());
         for raw in members.as_slice() {
             let neighbour = NodeId::from_raw(*raw);

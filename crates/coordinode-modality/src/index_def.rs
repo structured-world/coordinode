@@ -12,6 +12,8 @@ use coordinode_core::graph::types::VectorMetric;
 pub use coordinode_core::index::identity::{GenerationId, IndexId};
 use serde::{Deserialize, Serialize};
 
+mod held;
+
 /// Reader behaviour while an index is in [`IndexState::Building`].
 ///
 /// Default [`Self::Block`] preserves the pre-state semantics: queries see
@@ -423,6 +425,24 @@ struct PlacementSizeView {
     selection: ListLen,
 }
 
+impl PlacementSizeView {
+    /// See [`IndexDefinition::for_placement_bound`].
+    fn for_placement(&self) -> usize {
+        let d = &self.descriptor;
+        let strings = d.name.0
+            + d.description.0
+            + d.label.0
+            + d.properties.bytes
+            + d.filter.0
+            + d.state.0
+            + d.owner.0;
+        strings
+            + LIST_ROOM
+                * (d.properties.names * core::mem::size_of::<String>()
+                    + self.selection.0 * core::mem::size_of::<SelectionPart>())
+    }
+}
+
 /// [`IndexDescriptor`] as encoded, its kept strings and names measured.
 #[derive(Deserialize)]
 struct DescriptorSizeView {
@@ -443,8 +463,7 @@ struct DescriptorSizeView {
     _ttl_seconds: serde::de::IgnoredAny,
     #[serde(rename = "vector_config")]
     _vector_config: serde::de::IgnoredAny,
-    #[serde(rename = "text_config")]
-    _text_config: serde::de::IgnoredAny,
+    text_config: Option<TextConfigSize>,
     state: StrBytes,
     #[serde(rename = "online_during_build")]
     _online_during_build: serde::de::IgnoredAny,
@@ -453,6 +472,45 @@ struct DescriptorSizeView {
     #[serde(rename = "maintenance")]
     _maintenance: serde::de::IgnoredAny,
     owner: StrBytes,
+}
+
+/// [`TextIndexConfig`] as encoded, its strings and fields measured.
+#[derive(Deserialize)]
+struct TextConfigSize {
+    fields: FieldsSize,
+    default_language: StrBytes,
+    language_override_property: StrBytes,
+}
+
+/// How many entries a map holds and the bytes of every string in it, read
+/// without keeping any.
+struct FieldsSize {
+    fields: usize,
+    bytes: usize,
+}
+
+impl<'de> Deserialize<'de> for FieldsSize {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Sum;
+        impl<'de> serde::de::Visitor<'de> for Sum {
+            type Value = FieldsSize;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a map")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<FieldsSize, A::Error> {
+                let (mut fields, mut bytes) = (0, 0);
+                while let Some((StrBytes(name), StrBytes(field))) = map.next_entry()? {
+                    fields += 1;
+                    bytes += name + field;
+                }
+                Ok(FieldsSize { fields, bytes })
+            }
+        }
+        deserializer.deserialize_map(Sum)
+    }
 }
 
 /// The bytes of every string a value holds, however nested, read without
@@ -1070,18 +1128,28 @@ impl IndexDefinition {
     /// The bytes are not an encoded definition.
     pub fn for_placement_bound(bytes: &[u8]) -> Result<usize, rmp_serde::decode::Error> {
         let view: PlacementSizeView = rmp_serde::from_slice(bytes)?;
-        let d = view.descriptor;
-        let strings = d.name.0
-            + d.description.0
-            + d.label.0
-            + d.properties.bytes
-            + d.filter.0
-            + d.state.0
-            + d.owner.0;
-        Ok(strings
-            + LIST_ROOM
-                * (d.properties.names * core::mem::size_of::<String>()
-                    + view.selection.0 * core::mem::size_of::<SelectionPart>()))
+        Ok(view.for_placement())
+    }
+
+    /// An upper bound of the heap bytes the whole definition encoded in
+    /// `bytes` takes decoded: as [`Self::for_placement_bound`], and the text
+    /// configuration, the only one that allocates.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are not an encoded definition.
+    pub fn decode_bound(bytes: &[u8]) -> Result<usize, rmp_serde::decode::Error> {
+        let view: PlacementSizeView = rmp_serde::from_slice(bytes)?;
+        let analyzers = view.descriptor.text_config.as_ref().map_or(0, |config| {
+            // The table grows by doubling when it is not sized at once.
+            let room = LIST_ROOM * config.fields.fields;
+            let table = coordinode_core::budget::table_bytes::<(String, TextFieldConfig)>(room);
+            table as usize
+                + config.fields.bytes
+                + config.default_language.0
+                + config.language_override_property.0
+        });
+        Ok(view.for_placement() + analyzers)
     }
 
     /// The key scopes holding the entries of `label` under `interpretation`:

@@ -307,6 +307,40 @@ fn rows_of_a_transaction_without_a_clock_land_at_its_commit() {
     }
 }
 
+/// A staged row pays for its key and value, and one that adds an entry for
+/// what the map of rows allocates for it too. A row staged again adds none,
+/// also where one more entry would need another node.
+#[test]
+fn a_staged_row_pays_for_its_bytes_and_the_nodes_it_adds() {
+    const BYTES: u64 = 2;
+    let (engine, oracle, _dir) = store();
+    with_table(&engine, &oracle);
+    let mut txn = begin(&engine, &oracle);
+    let budget = Arc::new(QueryBudget::new(DEFAULT_QUERY_MEMORY_LIMIT));
+    txn.charge_writes_to(Some(Arc::clone(&budget)));
+    let paid = |txn: &mut Transaction<'_>, key: u8| {
+        let before = budget.memory_used();
+        stage(txn, 1, &[key], b"v").expect("fits");
+        budget.memory_used() - before
+    };
+    // Rows that found room in the nodes there were, and rows that did not.
+    let (mut in_place, mut grown) = (0, 0);
+    for key in 0..64 {
+        match paid(&mut txn, key) {
+            BYTES => in_place += 1,
+            more => {
+                assert!(more > BYTES, "row {key} paid {more}");
+                grown += 1;
+            }
+        }
+        assert_eq!(paid(&mut txn, 0), BYTES, "beside {key} rows more");
+    }
+    assert!(
+        in_place > 0 && grown > 1,
+        "{in_place} in place, {grown} grown"
+    );
+}
+
 /// Staged rows count against the statement's memory: past the limit a row is
 /// refused, and so is every later one, however small. Bug prevented: rows of
 /// a load held in memory without bound.

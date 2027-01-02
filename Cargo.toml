@@ -71,6 +71,9 @@ tantivy = { version = "0.27", default-features = false, features = [
 # tantivy takes only from a type that vouches for a stable address; no code
 # here is unsafe. The maintained fork of `owning_ref`, which is unsound.
 safer_owning_ref = "0.5"
+# The automaton trait tantivy's term dictionary is searched with, which
+# tantivy takes but does not re-export.
+tantivy-fst = "0.5"
 # Stored full-text and encrypted stem tokens depend on the exact stems; the
 # search crate's stem-stability test fails when an update changes one.
 frostem = { version = "3", default-features = false, features = [

@@ -123,7 +123,7 @@ The common Neo4j scalar surface is implemented. See the [functions reference](./
 - **UPSERT MATCH** — atomic upsert without TOCTOU race conditions.
 - **Document properties** — nested maps with dot-notation access and concurrent-safe array mutations.
 - **Vectors on edges** — SIMILAR edges can store embeddings.
-- **SET ON VIOLATION SKIP** — skip constraint-violating nodes without aborting the query.
+- **SET ON VIOLATION SKIP**: leave a row the declared schema refuses unchanged without aborting the query.
 - **MERGE NODES**: native first-class entity resolution and deduplication. `MERGE NODES (a, b) INTO a TRANSFER EDGES FROM b TO a` collapses two nodes in a single transaction with property merge (KEEP FIRST / KEEP LAST / COALESCE / SET) and duplicate-edge handling (KEEP BOTH / MERGE PROPERTIES / KEEP TARGET). The closest Neo4j equivalent is the APOC procedure `apoc.refactor.mergeNodes()`, which is a plugin rather than part of the query language.
 - **Native triggers**: `CREATE / DROP / SHOW / ALTER TRIGGER` as first-class Cypher clauses, not a plugin. Definitions persist in the schema partition, replicate through Raft, survive backups. BEFORE / AFTER COMMIT timing, per-trigger `ON ERROR PROPAGATE | RETRY n [WITH BACKOFF ms] | DEAD_LETTER`, plus four-layer cycle protection: L1 cascade depth + L2 unique-trigger fanout (per-trigger overrides `CASCADE_LIMIT` / `CASCADE_FANOUT`), L3 static cycle detection at DDL (planned), L4 auto-disable circuit breaker (planned). The closest Neo4j equivalent is APOC's `apoc.trigger.add()`, which lives in a plugin: definitions are managed outside the query language, and the guarantees they inherit are the plugin's rather than the database's.
 

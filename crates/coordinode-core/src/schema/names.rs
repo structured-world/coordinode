@@ -14,9 +14,6 @@ use crate::graph::edge::edge_type_key_len;
 use crate::graph::intern::{DictionaryError, validate_name_len, validate_registration};
 use crate::schema::label_id::LabelId;
 
-#[cfg(test)]
-mod tests;
-
 /// What a graph name names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum GraphNameKind {
@@ -47,6 +44,49 @@ pub fn validate_graph_names(kind: GraphNameKind, names: &[&str]) -> Result<(), D
             .try_for_each(|name| validate_name_len(edge_type_key_len(name))),
     }
 }
+
+/// The bytes of a name a refusal quotes before it tells the rest by size.
+pub const QUOTED_NAME_BYTES: usize = 256;
+
+/// `name` as the text of a refusal quotes it: whole up to
+/// [`QUOTED_NAME_BYTES`], else its start and its size. A name can be of any
+/// length and a refusal made before anything is paid for, so its text takes
+/// no more than that.
+pub fn quoted(name: &str) -> impl core::fmt::Display + '_ {
+    quoted_parts(core::iter::once(name))
+}
+
+/// [`quoted`], of a name given piece by piece.
+pub fn quoted_parts<'n>(parts: impl Iterator<Item = &'n str> + Clone) -> impl core::fmt::Display {
+    Quoted(parts)
+}
+
+struct Quoted<I>(I);
+
+impl<'n, I: Iterator<Item = &'n str> + Clone> core::fmt::Display for Quoted<I> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Parts of names that exist: no overflow.
+        let whole: usize = self.0.clone().map(str::len).sum();
+        let mut left = if whole <= QUOTED_NAME_BYTES {
+            whole
+        } else {
+            QUOTED_NAME_BYTES
+        };
+        for part in self.0.clone() {
+            let shown = part.floor_char_boundary(left);
+            f.write_str(&part[..shown])?;
+            if shown < part.len() {
+                return write!(f, "... ({whole} bytes)");
+            }
+            left -= shown;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests;
 
 /// The authority that registers the graph names a write uses for the first
 /// time.

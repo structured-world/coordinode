@@ -9,11 +9,12 @@
 
 use std::ops::Bound;
 
-use coordinode_core::budget::{BudgetStop, MemoryCharge, QueryBudget};
+use coordinode_core::budget::{BudgetStop, MemoryCharge, QueryBudget, tree_bytes};
 use coordinode_core::graph::node::NodeRecord;
 use coordinode_core::schema::definition::{
     ImplicationOutcomes, LabelSchema, encode_label_current_revision_key, encode_label_schema_key,
 };
+use coordinode_core::schema::label_id::ImplicationState;
 use coordinode_core::schema::label_id::{
     LabelBinding, LabelId, decode_implied_by_key, implied_by_key, implied_by_prefix,
 };
@@ -22,8 +23,8 @@ use coordinode_core::txn::invariant::{ClaimPredicate, ClaimScope, ClaimSet};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    StagedPoints, Verdict, current_binding, identity_name, identity_record, is_node_row,
-    label_body, staged_schema_read, stored_binding,
+    LabelDefinition, StagedPoints, Verdict, current_binding, identity_name, identity_record,
+    is_node_row, label_body, staged_schema_read, stored_binding,
 };
 use crate::engine::core::StorageEngine;
 use crate::engine::partition::Partition;
@@ -77,10 +78,13 @@ pub(super) fn agrees(
     if revision == 0 || replaced {
         return Ok(Verdict::Holds);
     }
-    let Some(schema) = label_body(engine, label, revision, staged_points)? else {
+    let Some(schema) = label_body(engine, label, revision, staged_points, budget)? else {
         return Ok(Verdict::Undecidable);
     };
-    for implied in schema.implications().into_keys() {
+    let declared = schema.declared_implications();
+    let names = tree_bytes::<&str, ImplicationState>(declared.names());
+    let _paid = budget.map(|b| b.reserve(names)).transpose()?;
+    for implied in declared.states().into_keys() {
         // The record was staged under the identity the name had for the
         // attempt. A name dropped since, or used again, is of none or another:
         // the attempt is made again rather than left implying a retired label.
@@ -93,13 +97,13 @@ pub(super) fn agrees(
         if staged_schema_read(engine, staged_points, parent.to_vec())?.is_none() {
             return Ok(Verdict::Broken);
         }
-        if let Some(parent) = definition(engine, implied, staged_points)?
+        if let Some(parent) = definition(engine, implied, staged_points, budget)?
             && let Some(conflict) = direct_implication_conflict(&schema, &parent)
         {
             return Ok(Verdict::Contradicts(conflict.to_string()));
         }
     }
-    if !requires_more(engine, &schema)? {
+    if !requires_more(engine, &schema, budget)? {
         return Ok(Verdict::Holds);
     }
     let conflict = implying(binding.id)
@@ -493,8 +497,12 @@ fn implied_binding(
 /// the definition in force before the attempt does not: that it be no
 /// auxiliary label, or a property declared with another type or not at all.
 /// A label without a definition asks nothing.
-fn requires_more(engine: &StorageEngine, schema: &LabelSchema) -> StorageResult<bool> {
-    let in_force = definition(engine, &schema.name, &WriteBuffer::new())?;
+fn requires_more(
+    engine: &StorageEngine,
+    schema: &LabelSchema,
+    budget: Option<&QueryBudget>,
+) -> StorageResult<bool> {
+    let in_force = definition(engine, &schema.name, &WriteBuffer::new(), budget)?;
     let candidate = schema.candidate().map(|c| &c.properties);
     Ok(schema.is_auxiliary()
         || [Some(&schema.properties), candidate]
@@ -509,25 +517,26 @@ fn requires_more(engine: &StorageEngine, schema: &LabelSchema) -> StorageResult<
             }))
 }
 
-/// The definition label `name` has once the attempt commits; `None` when it
-/// is declared nowhere.
+/// The definition label `name` has once the attempt commits, paid by
+/// `budget`; `None` when it is declared nowhere.
 ///
 /// # Errors
 ///
 /// [`StorageError::Conflict`] when the binding names a revision whose body is
 /// not stored: a commit is still being applied, and is never read as a label
 /// that declares nothing.
-fn definition(
+fn definition<'b>(
     engine: &StorageEngine,
     name: &str,
     staged_points: StagedPoints<'_>,
-) -> StorageResult<Option<LabelSchema>> {
+    budget: Option<&'b QueryBudget>,
+) -> StorageResult<Option<LabelDefinition<'b>>> {
     let revision =
         current_binding(engine, name, staged_points)?.map_or(0, |b| b.declared_revision());
     if revision == 0 {
         return Ok(None);
     }
-    label_body(engine, name, revision, staged_points)?
+    label_body(engine, name, revision, staged_points, budget)?
         .map(Some)
         .ok_or(StorageError::Conflict)
 }
@@ -552,8 +561,8 @@ impl Implying<'_> {
             let name = identity_name(child, &identity)?;
             // A record is written and removed with the definition that states
             // it. One without the other is a commit still being applied.
-            let child =
-                definition(self.engine, name, self.staged_points)?.ok_or(StorageError::Conflict)?;
+            let child = definition(self.engine, name, self.staged_points, self.budget)?
+                .ok_or(StorageError::Conflict)?;
             Ok(judge(&child))
         })
     }

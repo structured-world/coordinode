@@ -8,12 +8,14 @@
 //! the transaction itself come on top, and whether the index can serve the
 //! reader at all is judged apart from any of them.
 
-use coordinode_core::budget::{BudgetStop, QueryBudget};
+use coordinode_core::budget::{BudgetStop, MemoryCharge, QueryBudget};
 use coordinode_core::graph::node::NodeId;
 use coordinode_modality::StoreError;
 use coordinode_storage::engine::applied::{AppliedPosition, AppliedWatch, PendingKeys};
 use coordinode_storage::engine::core::StorageEngine;
 use rustc_hash::FxHashSet;
+
+use crate::executor::row::{insert_distinct_charged, table_bytes};
 
 /// A set of changes an index's entries cannot be trusted for, from one source
 /// of them or several put together.
@@ -35,28 +37,6 @@ impl IndexDelta {
         matches!(self, Self::Nodes(nodes) if nodes.is_empty())
     }
 
-    /// This delta with `nodes` added: a transaction's own writes, which no
-    /// index holds until it commits.
-    #[must_use]
-    pub fn with_nodes(self, nodes: impl IntoIterator<Item = NodeId>) -> Self {
-        match self {
-            Self::Nodes(mut set) => {
-                set.extend(nodes);
-                Self::Nodes(set)
-            }
-            Self::Unknown => Self::Unknown,
-        }
-    }
-
-    /// Both deltas: unknown when either is.
-    #[must_use]
-    pub fn union(self, other: Self) -> Self {
-        match other {
-            Self::Nodes(nodes) => self.with_nodes(nodes),
-            Self::Unknown => Self::Unknown,
-        }
-    }
-
     /// The nodes of `shard_id` written at or after storage seqno `since`: for
     /// a read at timestamp T (`since` = T + 1), the nodes whose state then an
     /// index of the current state does not hold; for a view at storage
@@ -70,21 +50,20 @@ impl IndexDelta {
     /// one released from it is wholly in the store. Costs no walk of the
     /// store when nothing was written from `since` on.
     ///
+    /// The charge given with it pays for it, and is held as long.
+    ///
     /// # Errors
     ///
-    /// The store could not list the changed keys.
-    pub fn written_since(
+    /// The store could not list the changed keys, or `budget` stopped it.
+    pub fn written_since<'b>(
         engine: &StorageEngine,
         shard_id: u16,
         since: u64,
-    ) -> Result<Self, StoreError> {
-        use coordinode_modality::NodeStore as _;
-        Ok(Self::Nodes(
-            coordinode_modality::LocalNodeStore
-                .written_since(engine, shard_id, since)?
-                .into_iter()
-                .collect(),
-        ))
+        budget: &'b QueryBudget,
+    ) -> Result<(Self, MemoryCharge<'b>), StoreError> {
+        let mut delta = ChargedDelta::none(budget);
+        delta.add_written_since(engine, shard_id, since)?;
+        Ok(delta.into_parts())
     }
 
     /// Whether the index's entry for `node` cannot be trusted.
@@ -93,6 +72,116 @@ impl IndexDelta {
             Self::Nodes(nodes) => nodes.contains(&node),
             Self::Unknown => true,
         }
+    }
+}
+
+/// An [`IndexDelta`] a statement gathers, with the charge paying for it.
+#[derive(Debug)]
+pub(crate) struct ChargedDelta<'b> {
+    delta: IndexDelta,
+    /// Pays for the table of the nodes and nothing else.
+    table: MemoryCharge<'b>,
+}
+
+impl<'b> ChargedDelta<'b> {
+    /// No write, charged to `budget` from here on.
+    pub(crate) fn none(budget: &'b QueryBudget) -> Self {
+        Self {
+            delta: IndexDelta::Nodes(FxHashSet::default()),
+            table: budget.empty_charge(),
+        }
+    }
+
+    /// What is gathered so far.
+    pub(crate) fn get(&self) -> &IndexDelta {
+        &self.delta
+    }
+
+    /// What is gathered, and its charge to be held as long.
+    pub(crate) fn into_parts(self) -> (IndexDelta, MemoryCharge<'b>) {
+        (self.delta, self.table)
+    }
+
+    /// Add `more`: unknown when either is.
+    ///
+    /// # Errors
+    ///
+    /// The memory limit refused the larger table.
+    pub(crate) fn add(&mut self, more: IndexDelta) -> Result<(), BudgetStop> {
+        match (&mut self.delta, more) {
+            (IndexDelta::Unknown, _) => {}
+            (known, IndexDelta::Unknown) => {
+                *known = IndexDelta::Unknown;
+                self.table.shrink(self.table.bytes());
+            }
+            // The first nodes come with a table of their own.
+            (IndexDelta::Nodes(known), IndexDelta::Nodes(nodes)) if known.capacity() == 0 => {
+                if nodes.capacity() > 0 {
+                    self.table.grow(table_bytes::<NodeId>(nodes.capacity()))?;
+                    *known = nodes;
+                }
+            }
+            (IndexDelta::Nodes(_), IndexDelta::Nodes(nodes)) => {
+                for node in nodes {
+                    self.add_node(node)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Add the nodes [`IndexDelta::written_since`] names.
+    ///
+    /// # Errors
+    ///
+    /// The store could not list the changed keys, or the budget stopped it.
+    pub(crate) fn add_written_since(
+        &mut self,
+        engine: &StorageEngine,
+        shard_id: u16,
+        since: u64,
+    ) -> Result<(), StoreError> {
+        use coordinode_modality::NodeStore as _;
+        if self.delta == IndexDelta::Unknown {
+            return Ok(());
+        }
+        // Until they are in the table.
+        let mut listed = self.table.empty_like();
+        let nodes = coordinode_modality::LocalNodeStore.written_since(
+            engine,
+            shard_id,
+            since,
+            &mut listed,
+        )?;
+        for node in nodes {
+            self.add_node(node)?;
+        }
+        Ok(())
+    }
+
+    /// Add `node`: a transaction's own write, for one, which no index holds
+    /// until it commits.
+    ///
+    /// # Errors
+    ///
+    /// The memory limit refused the larger table.
+    pub(crate) fn add_node(&mut self, node: NodeId) -> Result<(), BudgetStop> {
+        if let IndexDelta::Nodes(known) = &mut self.delta {
+            insert_distinct_charged(known, node, &mut self.table)?;
+        }
+        Ok(())
+    }
+
+    /// Add what `other` gathered, which is empty after.
+    ///
+    /// # Errors
+    ///
+    /// The memory limit refused the larger table.
+    pub(crate) fn absorb(&mut self, other: &mut Self) -> Result<(), BudgetStop> {
+        let emptied = IndexDelta::Nodes(FxHashSet::default());
+        self.add(core::mem::replace(&mut other.delta, emptied))?;
+        other.table.shrink(other.table.bytes());
+        Ok(())
     }
 }
 
@@ -178,3 +267,6 @@ impl ViewWatch {
         self.landing.settle(budget)
     }
 }
+
+#[cfg(test)]
+mod tests;

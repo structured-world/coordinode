@@ -704,14 +704,19 @@ fn a_check_that_cannot_spill_fails_and_lookups_keep_answering_from_the_records()
 #[test]
 fn a_check_spilling_to_scratch_repairs_what_it_finds() {
     let (mut db, _dir) = open_db();
+    // Room to read one record and to merge the runs, and not for the keys of
+    // the entries of all the users.
     db.set_index_build_config(coordinode_query::index::IndexBuildConfig {
-        check_memory: 256,
+        check_memory: 4096,
         ..db.index_build_config()
     });
     db.execute_cypher("CREATE INDEX u_city ON :U(city)")
         .expect("index");
+    // Made by the first run a check spills, and by nothing else.
+    let scratch = db.engine().data_dir().join("index-check");
+    assert!(!scratch.exists(), "nothing to spill yet");
     db.execute_cypher(
-        "UNWIND range(1, 50) AS i CREATE (:U {name: 'n' + toString(i), city: 'oslo'})",
+        "UNWIND range(1, 500) AS i CREATE (:U {name: 'n' + toString(i), city: 'oslo'})",
     )
     .expect("users");
     db.execute_cypher("CREATE (:U {name: 'r', city: 'rome'})")
@@ -731,8 +736,15 @@ fn a_check_spilling_to_scratch_repairs_what_it_finds() {
         "{outcome:?}"
     );
     assert_eq!(status.record.integrity, Integrity::Verified);
+    assert!(scratch.is_dir(), "the pass spilled");
+    // The entries themselves, which a lookup could answer without.
+    let entries = holders(&db, "u_city", "oslo");
+    assert_eq!(entries.len(), 500, "n7 back, r gone");
+    let owns = |node: i64| entries.contains(&u64::try_from(node).expect("id"));
+    assert!(owns(lost), "the lost entry is restored");
+    assert!(!owns(r), "the stray entry is removed");
     let oslo = found_by(&mut db, "city", "oslo");
-    assert_eq!(oslo.len(), 50, "n7 back, r gone");
+    assert_eq!(oslo.len(), 500);
     assert!(oslo.contains(&lost));
     assert!(!oslo.contains(&r));
 }
@@ -1634,9 +1646,10 @@ fn damage_found_after_spent_work_answers_from_what_is_left() {
     use coordinode_core::budget::BudgetStop;
     use coordinode_embed::db::{DatabaseError, StatementOptions};
     let (mut db, _dir) = open_db();
-    // The held value is kept twice (its row and the row joined to the node),
-    // which fits; one copy beside one record of about 64 KiB does not.
-    let limit: u64 = 100 << 10;
+    // The held value is kept three times (the parameter put into the plan,
+    // its row and the row joined to the node), which fits; the two there are
+    // before the lookup, beside one record of about 64 KiB, do not.
+    let limit: u64 = 150 << 10;
     let options = StatementOptions {
         query_memory_limit: Some(limit),
         ..Default::default()

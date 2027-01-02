@@ -814,7 +814,7 @@ impl PendingCommits {
             let wait = self
                 .next_id
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            crate::engine::wait::park(
+            coordinode_core::wait::park(
                 &mut table,
                 |table, waker| {
                     table.wakers.insert(wait, waker);
@@ -1512,7 +1512,7 @@ impl PendingCommits {
             let wait = self
                 .next_id
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let timed_out = crate::engine::wait::park(
+            let timed_out = coordinode_core::wait::park(
                 &mut table,
                 |table, waker| {
                     table.wakers.insert(wait, waker);

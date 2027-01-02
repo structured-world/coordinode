@@ -25,6 +25,31 @@ fn text(
     )
 }
 
+/// The analyzer named for a field is that of its text and of the words asked
+/// for. Bug prevented: the text was read in the language it was guessed to be
+/// in, in which "a thread" is Spanish, and the word was not found in it.
+#[test]
+fn the_analyzer_of_a_field_reads_its_text() {
+    let found = |analyzer: &str, stored: &str, asked: &str| {
+        let dir = TempDir::new().unwrap();
+        let reg = TextIndexRegistry::new(dir.path());
+        let mut config = test_config();
+        let field = crate::index::TextFieldConfig {
+            analyzer: analyzer.into(),
+        };
+        config.fields.insert("notes".into(), field);
+        reg.register(text(1, "notes", "User", vec!["notes".into()], config))
+            .unwrap();
+        reg.on_text_written("User", NodeId::from_raw(1), "notes", stored);
+        reg.search("User", "notes", asked, 10).unwrap().len()
+    };
+    assert_eq!(found("english", "a thread", "thread"), 1);
+    assert_eq!(found("english", "threads run", "running"), 1, "stemmed");
+    // Words are kept as they are.
+    assert_eq!(found("none", "threads run", "threads"), 1);
+    assert_eq!(found("none", "threads run", "running"), 0);
+}
+
 #[test]
 fn register_and_lookup() {
     let dir = TempDir::new().unwrap();

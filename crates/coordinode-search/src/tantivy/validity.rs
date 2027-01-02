@@ -68,18 +68,16 @@ impl Validities {
         self.by_node.insert(node_id, validity);
     }
 
-    /// The nodes whose indexed state does not hold at `at`, in ascending id
-    /// order: a search at `at` reads them from their timelines instead.
-    pub fn outside(&self, at: i64) -> Vec<u64> {
+    /// The nodes whose indexed state does not hold at `at`, in no order the
+    /// caller may rely on: a search at `at` reads them from their timelines
+    /// instead.
+    pub fn outside(&self, at: i64) -> impl Iterator<Item = u64> + '_ {
         let ended = self.ends.range(..=(at, u64::MAX)).map(|(_, node)| *node);
         let not_begun = self
             .starts
             .range((Bound::Excluded((at, u64::MAX)), Bound::Unbounded))
             .map(|(_, node)| *node);
-        let mut nodes: Vec<u64> = ended.chain(not_begun).collect();
-        nodes.sort_unstable();
-        nodes.dedup();
-        nodes
+        ended.chain(not_begun)
     }
 
     /// The earliest instant at which some node's indexed state stops

@@ -405,11 +405,55 @@ fn substitute_params_commutes_with_lowering() {
 
         // Lower first, then bind.
         let mut bind_after_lower = lower(&c);
-        bind_after_lower.substitute_params(&params);
+        let budget = coordinode_core::budget::QueryBudget::new(1 << 10);
+        let mut paid = budget.empty_charge();
+        bind_after_lower
+            .substitute_params(&params, &mut paid)
+            .expect("room");
 
         assert_eq!(
             lower_after_bind, bind_after_lower,
             "substitute_params/lowering must commute for {c:?}"
         );
     }
+}
+
+/// A value named at several places of an expression is copied to each, and
+/// each copy is paid for before it is made: the place there is no room for
+/// stays unbound. Bug prevented: a plan held as many copies of a large
+/// parameter as it named, none of them counted.
+#[test]
+fn every_copy_of_a_parameter_is_paid_for_before_it_is_made() {
+    use coordinode_core::budget::{BudgetStop, QueryBudget};
+    let params =
+        std::collections::HashMap::from([("p".to_string(), Value::String("x".repeat(1_000)))]);
+    let named = CExpr::List(vec![CExpr::Parameter("p".into()); 3]);
+
+    let enough = QueryBudget::new(3_000);
+    let mut paid = enough.empty_charge();
+    let mut bound = lower(&named);
+    bound
+        .substitute_params(&params, &mut paid)
+        .expect("room for all three");
+    assert_eq!(paid.bytes(), 3_000);
+
+    let tight = QueryBudget::new(2_999);
+    let mut paid = tight.empty_charge();
+    let mut bound = lower(&named);
+    let refused = bound.substitute_params(&params, &mut paid);
+    assert_eq!(
+        refused,
+        Err(BudgetStop::Memory {
+            requested: 1_000,
+            used: 2_000,
+            limit: 2_999,
+        })
+    );
+    let mut left = 0;
+    bound.for_each_child_mut(&mut |child| {
+        if let crate::plan::expr::ExprChild::Expr(crate::plan::expr::Expr::Parameter(_)) = child {
+            left += 1;
+        }
+    });
+    assert_eq!(left, 1);
 }

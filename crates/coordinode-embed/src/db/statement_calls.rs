@@ -18,7 +18,6 @@ use coordinode_query::advisor::source::SourceContext;
 use coordinode_query::executor::catalog_wait::WaitEnded;
 use coordinode_query::executor::row::Row;
 use coordinode_query::executor::runner::WriteStats;
-use coordinode_storage::engine::transaction::TransactionState;
 use parking_lot::RwLock;
 
 use super::catalog::{
@@ -26,9 +25,13 @@ use super::catalog::{
 };
 use super::interactive::{Arrival, Committed, StatementInTransaction, TurnWait, host_actor};
 use super::{
-    AdmittedRun, CommitOptions, CypherResult, Database, DatabaseError, HandBack, HandedBack,
-    Parameters, ParkedStatement, RollbackOptions, StatementOptions, statement_budget,
+    AdmittedRun, Answer, CommitOptions, CypherResult, Database, DatabaseError, HandBack,
+    HandedBack, Parameters, ParkedStatement, RollbackOptions, StatementOptions, statement_budget,
 };
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
+mod tests;
 
 /// Statements over one database, its own or shared, and the commands ending
 /// the transactions they run in.
@@ -227,7 +230,7 @@ impl<'d> StatementCalls<'d> {
                 state,
                 taken,
             } => match in_view.outwait(None) {
-                Ok(()) => taken.finish(rows, state.map(|state| *state)),
+                Ok(()) => taken.finish(rows, state),
                 Err(failed) => Err(taken.fail(failed)),
             },
             StatementInTransaction::Parked { parked, taken } => {
@@ -324,12 +327,11 @@ impl<'d> StatementCalls<'d> {
 
     /// Take a parked statement through its waits, the database given back for
     /// each, to its end.
-    #[allow(clippy::type_complexity)]
     fn carry_on(
         &self,
         mut parked: Box<ParkedStatement>,
         within: Within,
-    ) -> Result<(Vec<Row>, WriteStats, Option<TransactionState>), DatabaseError> {
+    ) -> Result<Answer, DatabaseError> {
         loop {
             let ParkedStatement { wait, rest } = *parked;
             let budget = Arc::clone(&rest.session.budget);

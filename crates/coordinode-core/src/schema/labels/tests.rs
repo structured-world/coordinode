@@ -2,7 +2,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use super::*;
-use crate::schema::definition::{PropertyDef, PropertyType};
+use crate::budget::{BatchedWork, BudgetStop, CancelFlag, QueryBudget};
+use crate::schema::definition::PropertyType;
 
 /// A catalog of label definitions; a label absent from it is undeclared.
 /// Each name met gets the next id, in the order it is first met, as the
@@ -53,13 +54,13 @@ impl Catalog {
     /// The stored labels of a node written with `labels`, by name.
     fn resolve(&self, labels: &[&str]) -> Result<Vec<String>, LabelKindError> {
         let ids: Vec<LabelId> = labels.iter().map(|l| self.id(l)).collect();
-        resolve_node_labels(&ids, |l| self.facts(l))
+        resolve_node_labels(&ids, |l| self.facts(l), |_| Ok(()))
             .expect("catalog never fails")
             .map(|resolved| self.names(&resolved.labels))
     }
 
     fn implied(&self, label: &str) -> Result<ImpliedLabels, LabelKindError> {
-        compile_implied(self.id(label), |l| self.facts(l)).expect("catalog never fails")
+        compile_implied(self.id(label), |l| self.facts(l), |_| Ok(())).expect("catalog never fails")
     }
 
     /// Every label a node written with `labels` carries.
@@ -70,7 +71,7 @@ impl Catalog {
             .iter()
             .map(|l| self.id(l))
             .collect();
-        let implied = compile_implied(stored[0], |l| self.facts(l))
+        let implied = compile_implied(stored[0], |l| self.facts(l), |_| Ok(()))
             .expect("catalog never fails")
             .expect("no cycle");
         Membership::new(&stored, &implied)
@@ -80,8 +81,12 @@ impl Catalog {
     }
 
     fn check(&self, schema: &LabelSchema) -> Result<(), LabelDeclarationError> {
-        check_label_declaration(schema, |l| Ok::<_, String>(self.schemas.get(l).cloned()))
-            .expect("catalog never fails")
+        let budget = QueryBudget::new(1 << 20);
+        let checked = check_label_declaration(schema, &budget, |l| {
+            Ok::<_, BudgetStop>(self.schemas.get(l))
+        });
+        assert_eq!(budget.memory_used(), 0, "all of it is given back");
+        checked.expect("catalog never fails")
     }
 }
 
@@ -294,9 +299,189 @@ fn an_implication_cycle_is_refused() {
 #[test]
 fn a_catalog_failure_is_returned() {
     let labels = [LabelId::new(1).unwrap()];
-    let err = resolve_node_labels(&labels, |_| Err::<LabelFacts, _>("unreadable"))
+    let err = resolve_node_labels(&labels, |_| Err::<LabelFacts, _>("unreadable"), |_| Ok(()))
         .expect_err("catalog failure");
     assert_eq!(err, "unreadable");
+}
+
+/// Compiling what a type implies stops when its statement is cancelled, with
+/// memory to spare, also once every label was read and only implications to
+/// labels met before are left to follow. Bug prevented: a wide graph walked
+/// to its end for a client that has gone.
+#[test]
+fn a_cancelled_statement_stops_compiling_implications() {
+    // Each label implies every one before it: 100 labels, 4950 implications.
+    const LABELS: u32 = 100;
+    let id = |n: u32| LabelId::new(n).unwrap();
+    let last = id(LABELS);
+    let budget = QueryBudget::new(1 << 30);
+    let mut cache = ImpliedCache::default();
+    let compile = |cache: &mut ImpliedCache, cancel_after: u32| {
+        let (mut read, mut left) = (0, 0);
+        let mut walked = BatchedWork::new(&budget);
+        let compiled = cache.compile(
+            last,
+            |label| {
+                read += 1;
+                if read == cancel_after {
+                    budget.cancel();
+                }
+                Ok(LabelFacts {
+                    implies: (1..label.get()).map(id).collect(),
+                    ..Default::default()
+                })
+            },
+            |units| {
+                left += 1;
+                walked.add(units)
+            },
+        );
+        (compiled, read, left)
+    };
+
+    let (compiled, read, followed) = compile(&mut cache, 0);
+    assert_eq!(compiled, Ok(Ok(())));
+    assert_eq!((read, followed), (LABELS, LABELS * (LABELS - 1) / 2));
+    let mut stopped = ImpliedCache::default();
+    let (compiled, read, followed) = compile(&mut stopped, LABELS);
+    assert_eq!(compiled, Err(BudgetStop::Cancelled));
+    assert_eq!(read, LABELS, "every label was read before");
+    assert!(followed < LABELS * (LABELS - 1) / 2, "{followed}");
+    assert!(stopped.implied(last).is_none(), "nothing is half compiled");
+
+    // One compiled before is there for the asking, cancelled or not.
+    let (compiled, read, followed) = compile(&mut cache, 0);
+    assert_eq!((compiled, read, followed), (Ok(Ok(())), 0, 0));
+}
+
+// --- LabelView ---
+
+/// What a view takes for the labels it met: its tables, and the names and
+/// lists in them.
+fn taken(view: &LabelView) -> u64 {
+    let names = |lens: &mut dyn Iterator<Item = usize>| lens.sum::<usize>() as u64;
+    let lists = |cache: &ImpliedCache| {
+        table_bytes::<(LabelId, ImpliedLabels)>(cache.compiled.capacity())
+            + cache
+                .compiled
+                .values()
+                .map(ImpliedLabels::held_bytes)
+                .sum::<u64>()
+    };
+    table_bytes::<(String, Option<LabelId>)>(view.ids.capacity())
+        + names(&mut view.ids.keys().map(String::len))
+        + table_bytes::<(LabelId, String)>(view.names.capacity())
+        + names(&mut view.names.values().map(String::len))
+        + table_bytes::<(String, ())>(view.relationship_types.capacity())
+        + names(&mut view.relationship_types.keys().map(String::len))
+        + lists(&view.implied)
+        + lists(&view.candidate_implied)
+}
+
+/// Everything a view learns is paid for as it is held, through every growth of
+/// its tables; what it met already costs nothing again, and what it forgets
+/// is told to the byte. Bug prevented: a view that grew with every label a
+/// statement met, outside the statement's memory.
+#[test]
+fn what_a_view_learns_is_paid_for_as_it_is_held() {
+    let budget = QueryBudget::new(1 << 20);
+    let mut paid = budget.empty_charge();
+    let mut view = LabelView::default();
+    let id = |n: u32| LabelId::new(n).unwrap();
+    for n in 1..=100 {
+        let name = format!("Label{n}");
+        // Met as bound to nothing, then bound: one place for its name.
+        view.learn_id_paid(&name, None, &mut paid).unwrap();
+        view.learn_id_paid(&name, Some(id(n)), &mut paid).unwrap();
+        assert_eq!(
+            (view.id(&name), view.name(id(n))),
+            (Some(Some(id(n))), Some(&*name))
+        );
+        // Paid for by whoever made it.
+        paid.grow(name.len() as u64).unwrap();
+        view.learn_name_paid(id(1_000 + n), name.clone(), &mut paid)
+            .unwrap();
+        view.learn_relationship_type(&name, &mut paid).unwrap();
+        assert!(view.knows_relationship_type(&name));
+        let implied = compile_implied(
+            id(n),
+            |label| {
+                let implies = if label == id(n) {
+                    (200..200 + n).map(id).collect()
+                } else {
+                    Default::default()
+                };
+                Ok::<_, BudgetStop>(LabelFacts {
+                    implies,
+                    ..Default::default()
+                })
+            },
+            |_| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        // Each copy is paid for by whoever compiled it.
+        paid.grow(2 * implied.held_bytes()).unwrap();
+        let known = view.implied_mut();
+        known.keep(id(n), implied.clone(), &mut paid).unwrap();
+        assert_eq!(known.implied(id(n)), Some(&implied));
+        let known = view.candidate_implied_mut();
+        known.keep(id(n), implied, &mut paid).unwrap();
+        assert_eq!(paid.bytes(), taken(&view), "{n} labels");
+    }
+    let before = paid.bytes();
+    view.learn_id_paid("Label7", Some(id(7)), &mut paid)
+        .unwrap();
+    assert_eq!(paid.bytes(), before, "met already");
+
+    paid.shrink(view.forget("Label7"));
+    assert_eq!(view.id("Label7"), None);
+    assert!(view.implied().implied(id(7)).is_none());
+    assert_eq!(
+        view.name(id(7)),
+        Some("Label7"),
+        "an identity keeps its name"
+    );
+    assert_eq!(paid.bytes(), taken(&view));
+    assert_eq!(view.forget("Label7"), 0, "forgotten already");
+}
+
+/// Without room for what it learns a view keeps nothing of it, and what paid
+/// for it before pays for the same.
+#[test]
+fn a_view_keeps_nothing_it_has_no_room_for() {
+    type Learn<'l> = &'l dyn Fn(&mut LabelView, &mut MemoryCharge<'_>) -> Result<(), BudgetStop>;
+    let id = LabelId::new(1).unwrap();
+    let learn: [Learn<'_>; 4] = [
+        &|view, paid| view.learn_id_paid("L", None, paid),
+        // Paid for as it was made: a refusal of its place gives that back.
+        &|view, paid| {
+            paid.grow(1)?;
+            view.learn_name_paid(id, "L".into(), paid)
+        },
+        &|view, paid| view.learn_relationship_type("L", paid),
+        // Paid for as it was compiled: a refusal of its place gives that back.
+        &|view, paid| {
+            let implied = ImpliedLabels([2, 3].map(|n| LabelId::new(n).unwrap()).into());
+            paid.grow(implied.held_bytes())?;
+            view.implied_mut().keep(id, implied, paid)
+        },
+    ];
+    for (at, learn) in learn.into_iter().enumerate() {
+        let ample = QueryBudget::new(1 << 20);
+        let mut paid = ample.empty_charge();
+        learn(&mut LabelView::default(), &mut paid).unwrap();
+        let least = paid.bytes();
+        let narrow = QueryBudget::new(least - 1);
+        let mut paid = narrow.empty_charge();
+        let mut view = LabelView::default();
+        let refused = learn(&mut view, &mut paid);
+        assert!(
+            matches!(refused, Err(BudgetStop::Memory { .. })),
+            "{at}: {refused:?}"
+        );
+        assert_eq!((paid.bytes(), taken(&view)), (0, 0), "{at}");
+    }
 }
 
 // --- check_label_declaration ---
@@ -418,6 +603,114 @@ fn a_transitively_implied_property_must_be_declared() {
 fn an_undeclared_label_may_be_implied() {
     let schema = type_label("Goal", &["Thing"], &[]);
     assert_eq!(Catalog::default().check(&schema), Ok(()));
+}
+
+/// `layers` of `wide` types, each implying every one of the next layer: the
+/// ways from the first layer to the last are `wide` to the power of `layers`.
+fn converging(layers: usize, wide: usize) -> Catalog {
+    let name = |layer: usize, at: usize| format!("L{layer:03}x{at:03}");
+    let mut catalog = Catalog::default();
+    for layer in 0..layers {
+        let next: Vec<String> = match layer + 1 {
+            last if last == layers => Vec::new(),
+            next => (0..wide).map(|at| name(next, at)).collect(),
+        };
+        let next: Vec<&str> = next.iter().map(String::as_str).collect();
+        for at in 0..wide {
+            catalog = catalog.with(type_label(&name(layer, at), &next, &[]));
+        }
+    }
+    catalog
+}
+
+/// The check of `schema` against `catalog` within `budget`, and how many
+/// times a definition was asked for.
+fn checked_within(
+    catalog: &Catalog,
+    schema: &LabelSchema,
+    budget: &QueryBudget,
+) -> (Result<Result<(), LabelDeclarationError>, BudgetStop>, usize) {
+    let mut asked = 0;
+    let checked = check_label_declaration(schema, budget, |label| {
+        asked += 1;
+        Ok::<_, BudgetStop>(catalog.schemas.get(label))
+    });
+    assert_eq!(budget.memory_used(), 0, "all of it is given back");
+    (checked, asked)
+}
+
+/// A declaration takes what the labels it reaches do, however many ways lead
+/// to them, and asks for each definition once.
+/// Bug prevented: each implication met queued its own copy of the way to it.
+#[test]
+fn a_declaration_takes_what_its_labels_do() {
+    let catalog = converging(32, 4);
+    let schema = type_label("Goal", &["L000x000"], &[]);
+    let budget = QueryBudget::new(128 << 10);
+    let (checked, asked) = checked_within(&catalog, &schema, &budget);
+    assert_eq!(checked, Ok(Ok(())));
+    assert_eq!(asked, 31 * 4 + 1);
+    let names: usize = catalog.schemas.keys().map(String::len).sum();
+    assert!(
+        budget.memory_peak() > names as u64 - 24,
+        "names are paid for"
+    );
+}
+
+/// Without room for the labels reached a declaration is refused by the
+/// budget, and once its statement is cancelled it ends, one that reaches a
+/// single label included.
+#[test]
+fn a_declaration_stops_with_its_budget() {
+    let catalog = converging(8, 8);
+    let schema = type_label("Goal", &["L000x000"], &[]);
+    let enough = QueryBudget::new(1 << 20);
+    assert_eq!(checked_within(&catalog, &schema, &enough).0, Ok(Ok(())));
+    for limit in [0, enough.memory_peak() / 2, enough.memory_peak() - 1] {
+        let (refused, _) = checked_within(&catalog, &schema, &QueryBudget::new(limit));
+        assert!(
+            matches!(refused, Err(BudgetStop::Memory { .. })),
+            "{limit}: {refused:?}"
+        );
+    }
+    for implied in ["L000x000", "L007x000"] {
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+        let budget = QueryBudget::new(1 << 20).with_cancel(cancel);
+        let schema = type_label("Goal", &[implied], &[]);
+        assert_eq!(
+            checked_within(&catalog, &schema, &budget).0,
+            Err(BudgetStop::Cancelled)
+        );
+    }
+}
+
+/// Of the ways back to the declared type a shortest one is named, in the
+/// order they are followed; and a label refused nearer than the way back is
+/// what the answer names.
+#[test]
+fn the_nearest_refusal_is_the_answer() {
+    let catalog = Catalog::default()
+        .with(type_label("A", &["B"], &[]))
+        .with(type_label("B", &["C"], &[]))
+        .with(type_label("C", &["Goal"], &[]))
+        .with(type_label("D", &["E"], &[]))
+        .with(type_label("E", &["Goal"], &[]));
+    assert_eq!(
+        catalog.check(&type_label("Goal", &["A", "D"], &[])),
+        Err(LabelDeclarationError::ImpliesItself {
+            label: "Goal".into(),
+            path: vec!["D".into(), "E".into()],
+        })
+    );
+    let catalog = catalog.with(auxiliary("Scope"));
+    assert_eq!(
+        catalog.check(&type_label("Goal", &["A", "Scope"], &[])),
+        Err(LabelDeclarationError::ImpliesAuxiliary {
+            label: "Goal".into(),
+            implied: "Scope".into(),
+        })
+    );
 }
 
 /// `schema` with a candidate under `operation` declaring `props`, and
@@ -546,6 +839,34 @@ fn candidates_come_together_only_where_either_alone_disagrees() {
 
     let unrelated = with_candidate(type_label("Goal", &[], &[]), 1, None, &title);
     assert!(!candidates_come_together(&unrelated, &parent_gains));
+}
+
+/// A reading that declares other properties than the definition in force is
+/// judged by those, on either side of the implication; a candidate is read
+/// only where there is one.
+#[test]
+fn a_reading_is_judged_by_the_properties_it_declares() {
+    let titled = [("title", PropertyType::String)];
+    let parent = type_label("Thing", &[], &titled);
+    let child = type_label("Goal", &["Thing"], &titled);
+    let nothing = std::collections::BTreeMap::new();
+    fn in_force(label: &LabelSchema) -> LabelReading<'_> {
+        LabelReading::in_force(label)
+    }
+    assert!(in_force(&child).agrees_with(in_force(&parent)));
+    assert!(!LabelReading::declaring(&child, &nothing).agrees_with(in_force(&parent)));
+    assert!(
+        LabelReading::declaring(&child, &nothing)
+            .agrees_with(LabelReading::declaring(&parent, &nothing))
+    );
+    // Implying nothing of the sort, it has nothing to agree on.
+    assert!(LabelReading::declaring(&parent, &nothing).agrees_with(in_force(&child)));
+
+    assert!(LabelReading::candidate(&child).is_none());
+    let retyped = with_candidate(child, 1, None, &[("title", PropertyType::Int)]);
+    let candidate = LabelReading::candidate(&retyped).expect("a candidate");
+    assert!(!candidate.agrees_with(in_force(&parent)));
+    assert!(in_force(&retyped).agrees_with(in_force(&parent)));
 }
 
 /// An auxiliary label cannot be directly implied whatever it declares.

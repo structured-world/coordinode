@@ -465,20 +465,6 @@ struct NodeRun<'u> {
     reach: &'u [u8],
 }
 
-/// Bytes a hash table of `capacity` entries of `T` allocates at most.
-fn table_bytes<T>(capacity: usize) -> u64 {
-    if capacity == 0 {
-        return 0;
-    }
-    let buckets = match capacity {
-        0..4 => 4,
-        4..8 => 8,
-        _ => (capacity * 8 / 7).next_power_of_two(),
-    };
-    // Its slots, its control bytes and one group of them past the end.
-    ((buckets * core::mem::size_of::<T>()).next_multiple_of(16) + buckets + 16) as u64
-}
-
 /// The labels a node changed again later in the unit carries after its
 /// last change so far.
 type Left<'u> = rustc_hash::FxHashMap<Cow<'u, [u8]>, Vec<LabelId>>;
@@ -792,7 +778,7 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
                     || self.in_run_after(key, None)
             })
             .count();
-        self.table = table_bytes::<(Cow<'u, [u8]>, Vec<LabelId>)>(again);
+        self.table = coordinode_core::budget::table_bytes::<(Cow<'u, [u8]>, Vec<LabelId>)>(again);
         self.lend(self.table)?;
         self.left = Left::with_capacity_and_hasher(again, Default::default());
         // A record stores at most a label per byte; a node carries at most
@@ -996,7 +982,8 @@ impl<'u, 'r, R: Room, F: FnMut(LogicalEvent<'u>, &mut R) -> Take> Projector<'u, 
         if self.left.len() == self.left.capacity() {
             // Past what the unit was counted to keep: the table doubles.
             let grown = (self.left.capacity().max(2)) * 2;
-            let bytes = table_bytes::<(Cow<'u, [u8]>, Vec<LabelId>)>(grown);
+            let bytes =
+                coordinode_core::budget::table_bytes::<(Cow<'u, [u8]>, Vec<LabelId>)>(grown);
             self.lend(bytes)?;
             self.left.reserve(grown - self.left.len());
             let old = core::mem::replace(&mut self.table, bytes);

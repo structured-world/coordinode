@@ -1,4 +1,6 @@
 use super::*;
+use crate::advisor::nplus1::NPlus1Config;
+use crate::advisor::source::SourceContext;
 
 fn make_ctx() -> AdvisorContext {
     AdvisorContext {
@@ -6,6 +8,31 @@ fn make_ctx() -> AdvisorContext {
         nplus1: Arc::new(NPlus1Detector::new()),
         dismissed: Arc::new(DismissedSet::new()),
     }
+}
+
+/// The rows of `call`, which leaves exactly what they hold paid for.
+#[track_caller]
+fn paid(
+    call: impl FnOnce(&QueryBudget) -> Result<Vec<ProcedureRow>, ExecutionError>,
+) -> Vec<ProcedureRow> {
+    let budget = QueryBudget::new(1 << 30);
+    let rows = call(&budget).unwrap();
+    let held = (rows.capacity() * size_of::<ProcedureRow>()) as u64
+        + rows.iter().map(crate::procedure::row_bytes).sum::<u64>();
+    assert_eq!(budget.memory_used(), held, "paid for what is returned");
+    rows
+}
+
+fn suggestions(ctx: &AdvisorContext) -> Vec<ProcedureRow> {
+    paid(|budget| super::suggestions(ctx, budget))
+}
+
+fn query_stats(ctx: &AdvisorContext) -> Vec<ProcedureRow> {
+    paid(|budget| super::query_stats(ctx, budget))
+}
+
+fn slow_queries(ctx: &AdvisorContext, args: &[Value]) -> Vec<ProcedureRow> {
+    paid(|budget| super::slow_queries(ctx, args, budget))
 }
 
 /// The value of `column` in `row`, located through the procedure's signature.
@@ -151,7 +178,8 @@ fn dismiss_and_check() {
 
     assert!(!suggestions(&ctx).is_empty());
 
-    let result = dismiss(&ctx, &[Value::String("0000000000000abc".to_string())]).unwrap();
+    let id = [Value::String("0000000000000abc".to_string())];
+    let result = paid(|budget| dismiss(&ctx, &id, budget));
     assert_eq!(result.len(), 1);
     assert_shape(Kind::Dismiss, &result);
     assert_eq!(
@@ -172,29 +200,154 @@ fn reset_clears_all() {
     ctx.registry.record(0xABC, "query", 100);
     ctx.dismissed.dismiss(0xABC);
 
-    let rows = reset(&ctx);
+    let rows = paid(|budget| reset(&ctx, budget));
     assert_shape(Kind::Reset, &rows);
 
     assert_eq!(ctx.registry.fingerprint_count(), 0);
     assert!(!ctx.dismissed.is_dismissed(0xABC));
 }
 
+/// Whether `answer` is a refusal for memory.
+fn refused(answer: Result<Vec<ProcedureRow>, ExecutionError>) -> bool {
+    matches!(
+        answer,
+        Err(ExecutionError::Budget(
+            coordinode_core::budget::BudgetStop::Memory { .. }
+        ))
+    )
+}
+
+/// A procedure that changes the advisor's state and cannot pay for its answer
+/// is refused before it changes anything.
+#[test]
+fn a_refused_answer_changes_nothing() {
+    let ctx = make_ctx();
+    ctx.registry.record(0xABC, "query", 100);
+    ctx.dismissed.dismiss(0xDEF);
+    let room = QueryBudget::new(8);
+
+    assert!(refused(reset(&ctx, &room)));
+    assert_eq!(ctx.registry.fingerprint_count(), 1);
+    assert!(ctx.dismissed.is_dismissed(0xDEF));
+
+    let id = [Value::String("abc".to_string())];
+    assert!(refused(dismiss(&ctx, &id, &room)));
+    assert!(!ctx.dismissed.is_dismissed(0xABC));
+}
+
+/// The query shapes left out of an answer cost it no memory: a large one that
+/// is not among those returned fits no copy of it in the room given. Bug
+/// prevented: every shape was copied, then all but the first ones dropped.
+#[test]
+fn shapes_left_out_of_an_answer_are_not_copied() {
+    const LARGE: usize = 1 << 20;
+    let ctx = make_ctx();
+    ctx.registry.record(0, &"q".repeat(LARGE), 10);
+    for fingerprint in 1..=100 {
+        for _ in 0..2 {
+            ctx.registry.record(fingerprint, "RETURN 1", 1_000);
+        }
+    }
+    let room = || QueryBudget::new(LARGE as u64 / 2);
+
+    assert_eq!(super::query_stats(&ctx, &room()).unwrap().len(), 100);
+    assert_eq!(super::suggestions(&ctx, &room()).unwrap().len(), 10);
+    let slow = [Value::Int(20), Value::Int(100)];
+    assert_eq!(super::slow_queries(&ctx, &slow, &room()).unwrap().len(), 20);
+    // Asked for, it is paid for before it is copied.
+    let all = [Value::Int(200), Value::Int(0)];
+    let short = room();
+    assert!(refused(super::slow_queries(&ctx, &all, &short)));
+    assert_eq!(short.memory_used(), 0, "a refused call keeps nothing");
+}
+
+/// Dismissed shapes give their places to those after them, however many they
+/// are.
+#[test]
+fn dismissed_shapes_leave_their_places_to_the_next() {
+    let ctx = make_ctx();
+    for fingerprint in 1..=200 {
+        ctx.registry.record(fingerprint, "dismissed", 1_000_000);
+        ctx.dismissed.dismiss(fingerprint);
+    }
+    ctx.registry.record(0xABC, "kept", 10);
+
+    let rows = suggestions(&ctx);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        column(Kind::Suggestions, &rows[0], "query"),
+        Value::String("kept".into())
+    );
+}
+
+/// The N+1 alerts of a query shape come before its own suggestion, and all of
+/// them count towards the ten returned.
+#[test]
+fn alerts_come_first_and_count_towards_the_ten() {
+    let ctx = AdvisorContext {
+        nplus1: Arc::new(NPlus1Detector::with_config(NPlus1Config {
+            threshold: 1,
+            ..NPlus1Config::default()
+        })),
+        ..make_ctx()
+    };
+    let kinds = |rows: &[ProcedureRow]| -> Vec<Value> {
+        rows.iter()
+            .map(|row| column(Kind::Suggestions, row, "kind"))
+            .collect()
+    };
+    let kind = |kind: SuggestionKind| Value::String(kind.to_string());
+
+    ctx.registry.record(1, "MATCH (n) RETURN n", 1_000_000);
+    ctx.registry.record(2, "RETURN 1", 10);
+    let calls_from = |line| {
+        let source = SourceContext::new("src/a.rs", line, "load");
+        ctx.nplus1.record(1, "MATCH (n) RETURN n", &source);
+    };
+    calls_from(7);
+    let rows = suggestions(&ctx);
+    assert_eq!(
+        kinds(&rows),
+        [
+            kind(SuggestionKind::BatchRewrite),
+            kind(SuggestionKind::CreateIndex),
+            kind(SuggestionKind::CreateIndex),
+        ]
+    );
+    assert_eq!(
+        column(Kind::Suggestions, &rows[0], "explanation"),
+        Value::String(ctx.nplus1.active_alerts()[0].suggestion.explanation.clone())
+    );
+
+    (8..40).for_each(calls_from);
+    assert_eq!(
+        kinds(&suggestions(&ctx)),
+        vec![kind(SuggestionKind::BatchRewrite); 10]
+    );
+}
+
 /// dismiss() with invalid hex is refused, naming the argument.
 #[test]
 fn dismiss_invalid_hex() {
     let ctx = make_ctx();
-    let err = dismiss(&ctx, &[Value::String("not-hex".to_string())]).unwrap_err();
-    assert!(matches!(
-        err,
-        ProcedureError::InvalidArgument { ref argument, .. } if argument == "id"
-    ));
+    assert!(names_the_id(&ctx, Value::String("not-hex".to_string())));
+}
+
+/// Whether `dismiss` refuses `id` as an invalid argument, naming it.
+fn names_the_id(ctx: &AdvisorContext, id: Value) -> bool {
+    matches!(
+        dismiss(ctx, &[id], &QueryBudget::new(1 << 20)),
+        Err(ExecutionError::Procedure(
+            ProcedureError::InvalidArgument { argument, .. }
+        )) if argument == "id"
+    )
 }
 
 /// dismiss(null) is refused rather than dismissing nothing silently.
 #[test]
 fn dismiss_null_is_refused() {
     let ctx = make_ctx();
-    assert!(dismiss(&ctx, &[Value::Null]).is_err());
+    assert!(names_the_id(&ctx, Value::Null));
 }
 
 /// Each advisor procedure lists the mode that matches what it touches:

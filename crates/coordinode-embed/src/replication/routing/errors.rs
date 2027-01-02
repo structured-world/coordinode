@@ -454,6 +454,16 @@ fn to_wire(err: DatabaseError) -> wire::RoutedError {
                 EvalError::VectorDomain(e) => return to_wire(E::VectorDomain(e)),
                 // A spent budget is its own case, wherever it was met.
                 EvalError::Budget(stop) => return to_wire(E::Budget(stop)),
+                // An accounting fault of the engine, nothing the statement's
+                // arithmetic did.
+                EvalError::ChargeTransfer(refused) => {
+                    return to_wire(E::Other(refused.to_string()));
+                }
+                // An expression the engine cannot run, as any other it does
+                // not support.
+                refused @ EvalError::PatternNotBuilt(_) => {
+                    return to_wire(E::Unsupported(refused.to_string()));
+                }
                 // None of these is arithmetic: each travels as the error it is
                 // answered as.
                 e @ (EvalError::NotANode(_) | EvalError::PercentileNotNumeric(_)) => {

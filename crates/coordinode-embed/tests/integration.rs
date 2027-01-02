@@ -20,6 +20,7 @@ mod integration {
     mod concurrent;
     mod constraints;
     mod contextual_names;
+    mod correlated_subqueries;
     mod crash;
     mod create_table;
     mod cross_match;
@@ -41,6 +42,7 @@ mod integration {
     mod index_key_length;
     mod index_profiles;
     mod index_repair;
+    mod index_scan_memory;
     mod interactive_txn;
     mod kill_fuzz;
     mod label_count;
@@ -73,6 +75,7 @@ mod integration {
     mod retype;
     mod schema;
     mod schema_publication;
+    mod set_clause;
     mod shared_engine;
     mod state_cut;
     mod table_names;

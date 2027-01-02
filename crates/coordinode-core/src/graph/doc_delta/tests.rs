@@ -390,6 +390,19 @@ fn encode_decode_roundtrip() {
         assert_eq!(encoded[0], PREFIX_DOC_DELTA);
         let decoded = DocDelta::decode(&encoded[1..]).expect("decode failed");
         assert_eq!(&decoded, delta, "roundtrip failed for {delta:?}");
+
+        // The same bytes from a buffer of the length told before.
+        let len = delta.encoded_len().expect("a length");
+        assert_eq!(len, encoded.len(), "{delta:?}");
+        let sized = delta.encode_sized(len).expect("encode");
+        assert_eq!((sized.capacity(), &sized), (len, &encoded), "{delta:?}");
+
+        // What decoding takes is told from the bytes, and refused of fewer.
+        let bound = DocDelta::decode_bound(&encoded[1..]).expect("a bound");
+        assert!(bound as u64 >= decoded.value_bytes(), "{delta:?}: {bound}");
+        for cut in 1..encoded.len() {
+            DocDelta::decode_bound(&encoded[1..cut]).expect_err("bytes cut short");
+        }
     }
 }
 
@@ -730,4 +743,204 @@ fn absent_null_wrong_kind_and_scalar_on_the_way_are_told_apart() {
     let mut held = null.clone();
     assert!(set(&[], rmpv::Value::from(1)).apply_to_held(&mut held));
     assert_eq!(held, Some(rmpv::Value::from(1)));
+}
+
+// --- What a change allocates ---
+
+/// The value at `path` of `doc`, as the bytes of its own list or map.
+fn room_at(doc: &rmpv::Value, path: &[String]) -> u64 {
+    let mut at = doc;
+    for field in path {
+        at = match at {
+            rmpv::Value::Map(entries) => entries
+                .iter()
+                .find(|(key, _)| key.as_str() == Some(field))
+                .map(|(_, value)| value)
+                .expect("the path"),
+            rmpv::Value::Array(items) => &items[field.parse::<usize>().expect("a position")],
+            other => panic!("{other:?} on the way"),
+        };
+    }
+    let slot = core::mem::size_of::<rmpv::Value>();
+    (match at {
+        rmpv::Value::Map(entries) => entries.capacity() * 2 * slot,
+        rmpv::Value::Array(items) => items.capacity() * slot,
+        _ => 0,
+    }) as u64
+}
+
+/// A list of `len` numbers with room for `room`.
+fn numbers(len: i64, room: usize) -> rmpv::Value {
+    let mut items = Vec::with_capacity(room);
+    items.extend((0..len).map(rmpv::Value::from));
+    rmpv::Value::Array(items)
+}
+
+/// What a change takes is told before it is made: a full list or map moves
+/// to one of twice the room, one with room to spare stays.
+#[test]
+fn the_growth_of_a_change_is_told_before_it() {
+    let one = || rmpv::Value::from(-1);
+    let push = |fields: &[&str]| DocDelta::ArrayPush {
+        target: PathTarget::Extra,
+        path: path(fields),
+        value: one(),
+    };
+    for (len, room) in [(0, 0), (1, 1), (4, 4), (9, 9), (64, 64), (3, 4), (0, 1)] {
+        let mut doc = make_map(vec![("list", numbers(len, room))]);
+        for (delta, grown) in [
+            (push(&["list"]), path(&["list"])),
+            (set(&["name"], one()), path(&[])),
+        ] {
+            let before = room_at(&doc, &grown);
+            let growth = delta.growth(Some(&doc));
+            assert!(delta.apply(&mut doc), "{delta:?}");
+            let after = room_at(&doc, &grown);
+            if before == after {
+                assert_eq!(growth, Growth::default(), "{delta:?} of {len} in {room}");
+            } else {
+                let name = if grown.is_empty() { "name".len() } else { 0 };
+                assert_eq!(
+                    growth.taken,
+                    after + name as u64,
+                    "{delta:?} of {len} in {room}"
+                );
+                assert_eq!(growth.freed, before, "{delta:?} of {len} in {room}");
+            }
+        }
+    }
+}
+
+/// Where nothing stands, the maps down to the value are told, and what holds
+/// them grows once; a change that leads nowhere, removes something or finds
+/// its value present takes nothing.
+#[test]
+fn a_change_that_adds_nothing_grows_nothing() {
+    let slot = core::mem::size_of::<rmpv::Value>() as u64;
+    let deep = DocDelta::ArrayPush {
+        target: PathTarget::Extra,
+        path: path(&["a", "bc"]),
+        value: rmpv::Value::Nil,
+    };
+    // Two maps of an entry each, their names, and the list of the value.
+    assert_eq!(deep.growth(None).taken, 5 * slot + 3);
+    // The document at hand is full: four entries for one, with the first name.
+    let full = make_map(vec![("x", numbers(1, 1))]);
+    let growth = deep.growth(Some(&full));
+    assert_eq!(growth.taken, 4 * 2 * slot + 1 + 3 * slot + 2);
+    assert_eq!(growth.freed, 2 * slot);
+    assert_eq!(deep.growth_at(Some(&full), &path(&["x"])).taken, 4 * slot);
+
+    let add = |value: i64| DocDelta::ArrayAddToSet {
+        target: PathTarget::Extra,
+        path: path(&["x"]),
+        value: rmpv::Value::from(value),
+    };
+    assert_eq!(add(0).growth(Some(&full)), Growth::default());
+    assert_eq!(add(7).growth(Some(&full)).taken, 4 * slot);
+    for nothing in [
+        set(&["x", "7"], rmpv::Value::Nil),
+        set(&["x", "0", "y"], rmpv::Value::Nil),
+        set(&["x", "0"], rmpv::Value::Nil),
+        set(&[], rmpv::Value::Nil),
+        DocDelta::DeletePath {
+            target: PathTarget::Extra,
+            path: path(&["x"]),
+        },
+        DocDelta::ArrayPull {
+            target: PathTarget::Extra,
+            path: path(&["x"]),
+            value: rmpv::Value::from(0),
+        },
+    ] {
+        assert_eq!(
+            nothing.growth(Some(&full)),
+            Growth::default(),
+            "{nothing:?}"
+        );
+    }
+}
+
+/// What a delta touches is read from its head alone, for every kind of it:
+/// the property it targets, by id or by name, and no other. All undeclared
+/// properties at once touch any name; a removal without a name, none.
+#[test]
+fn what_a_delta_touches_is_told_from_its_head() {
+    let big = || rmpv::Value::String("v".repeat(1 << 16).into());
+    let every = |target: PathTarget, name: &str| {
+        let path = || vec![name.to_string(), "deep".to_string()];
+        let key = || Some(name.to_string());
+        [
+            DocDelta::SetPath {
+                target: target.clone(),
+                path: path(),
+                value: big(),
+            },
+            DocDelta::DeletePath {
+                target: target.clone(),
+                path: path(),
+            },
+            DocDelta::ArrayPush {
+                target: target.clone(),
+                path: path(),
+                value: big(),
+            },
+            DocDelta::ArrayPull {
+                target: target.clone(),
+                path: path(),
+                value: big(),
+            },
+            DocDelta::ArrayAddToSet {
+                target: target.clone(),
+                path: path(),
+                value: big(),
+            },
+            DocDelta::Increment {
+                target: target.clone(),
+                path: path(),
+                amount: 1.0,
+            },
+            DocDelta::RemoveProperty {
+                target: target.clone(),
+                key: key(),
+            },
+            DocDelta::SetProperty {
+                target,
+                key: key(),
+                value: crate::graph::types::Value::Int(1),
+            },
+        ]
+    };
+    let touches = |delta: &DocDelta, fields: &[u32], names: &[&str]| {
+        let operand = delta.encode().expect("encode");
+        DocDelta::touches(&operand[1..], fields, names).expect("a delta")
+    };
+    for delta in every(PathTarget::PropField(70_000), "body") {
+        assert!(touches(&delta, &[3, 70_000], &[]), "{:?}", delta.target());
+        assert!(!touches(&delta, &[3], &["body"]), "its target is the id");
+    }
+    for delta in every(PathTarget::Extra, "body") {
+        assert!(touches(&delta, &[], &["name", "body"]));
+        assert!(!touches(&delta, &[1], &["name", "deep"]));
+    }
+    let whole = DocDelta::SetPath {
+        target: PathTarget::Extra,
+        path: vec![],
+        value: big(),
+    };
+    assert!(touches(&whole, &[], &["name"]));
+    assert!(!touches(&whole, &[1], &[]));
+    let nameless = DocDelta::RemoveProperty {
+        target: PathTarget::Extra,
+        key: None,
+    };
+    assert!(!touches(&nameless, &[], &["name"]));
+
+    let operand = whole.encode().expect("encode");
+    for cut in 1..4 {
+        assert!(
+            DocDelta::touches(&operand[1..cut], &[], &["name"]).is_err(),
+            "cut at {cut}"
+        );
+    }
 }

@@ -458,6 +458,57 @@ fn a_missing_field_dictionary_with_stored_properties_refuses_to_open() {
     );
 }
 
+/// A definition is not put in force over a stored property whose id lost its
+/// name: the one that declares a property named "?" is refused with the
+/// reason, and the label keeps the definition it had.
+/// Bug prevented: the property without a name was judged as one named "?".
+#[test]
+fn a_definition_over_a_property_without_its_name_is_not_put_in_force() {
+    use coordinode_core::graph::intern::field_id_key;
+    use coordinode_core::schema::definition::{LabelSchema, PropertyDef, PropertyType, SchemaMode};
+    use coordinode_modality::{LocalSchemaStore, SchemaStore as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute_cypher("CREATE (:Doc {colour: 'red'})").unwrap();
+    let colour = db.interner().unwrap().lookup("colour").expect("bound");
+    let name = field_id_key(colour);
+    db.engine().delete(Partition::Schema, &name).unwrap();
+
+    let asked = || {
+        let mut schema = LabelSchema::new_node_id("Doc");
+        schema.set_mode(SchemaMode::Strict);
+        schema.add_property(PropertyDef::new("?", PropertyType::String));
+        schema
+    };
+    let refused = match db.create_label_schema(asked()) {
+        Ok(revision) => panic!("revision {revision} is in force"),
+        Err(refused) => refused.to_string(),
+    };
+    assert!(
+        refused.contains(&format!("field id {colour} is stored but has no binding")),
+        "{refused}"
+    );
+    let kept = LocalSchemaStore::new(db.engine())
+        .load_label("Doc")
+        .unwrap();
+    assert!(
+        kept.as_ref()
+            .is_none_or(|kept| kept.get_property("?").is_none() && kept.candidate().is_none()),
+        "{kept:?}"
+    );
+
+    // Under its own name the stored property is one the definition does not
+    // know; under the declared one it is the property asked for.
+    db.engine()
+        .put(Partition::Schema, &name, b"colour")
+        .unwrap();
+    let refused = db.create_label_schema(asked()).unwrap_err().to_string();
+    assert!(refused.contains("colour"), "{refused}");
+    db.engine().put(Partition::Schema, &name, b"?").unwrap();
+    db.create_label_schema(asked()).expect("the node holds it");
+}
+
 /// With no dictionary, a row that is no node record of its partition refuses
 /// the open, by its key, on both attempts: whether it held properties cannot
 /// be told. Bug prevented: the row was passed over, and the store served as

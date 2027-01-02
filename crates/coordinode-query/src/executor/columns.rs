@@ -7,8 +7,11 @@
 //! statement uses as a whole node (returned, passed under another name,
 //! handed to a function that reads it whole) keeps every property, and so does
 //! every variable of a statement holding an operator this analysis does not
-//! cover.
+//! cover. Of the changing operators it covers a SET of paths below properties
+//! alone: such a change is made and judged where the node is stored, and reads
+//! of its row no more than the property and the values name.
 
+use crate::plan::SetItem;
 use crate::plan::expr::{Expr, MapProjItem};
 use crate::planner::logical::LogicalOp;
 
@@ -20,9 +23,18 @@ pub struct NodeColumns {
     // a list searched in order costs less than hashing them, and is built
     // once per statement.
     wanted: Vec<(String, Vec<String>)>,
+    /// Whether the statement changes nodes.
+    changes_nodes: bool,
 }
 
 impl NodeColumns {
+    /// Whether the statement changes nodes: the row of a temporal one, whose
+    /// change makes a next version of the one matched, keeps every property
+    /// then.
+    pub(crate) fn changes_nodes(&self) -> bool {
+        self.changes_nodes
+    }
+
     /// The properties `variable` needs, each once, or `None` when its rows
     /// keep all.
     pub fn of(&self, variable: &str) -> Option<&[String]> {
@@ -61,7 +73,9 @@ impl NodeColumns {
         }
         if let LogicalOp::Project { items, .. } = top {
             for item in items {
-                if let Expr::Variable(var) = &item.expr {
+                if let Expr::Variable(var) = &item.expr
+                    && item.slot.is_none()
+                {
                     uses.use_whole(var);
                 }
             }
@@ -86,6 +100,8 @@ struct Uses<'a> {
     properties: Vec<(&'a str, Vec<&'a str>)>,
     /// Variables used as a whole node.
     whole: Vec<&'a str>,
+    /// Whether a SET was met.
+    changes_nodes: bool,
 }
 
 impl<'a> Uses<'a> {
@@ -102,6 +118,7 @@ impl<'a> Uses<'a> {
         });
         NodeColumns {
             wanted: wanted.collect(),
+            changes_nodes: self.changes_nodes,
         }
     }
 
@@ -153,9 +170,11 @@ impl<'a> Uses<'a> {
                         Expr::Star => return None,
                         // Passed on under its own name, its columns with it:
                         // what follows decides what it needs. Under another
-                        // name, kept whole.
+                        // name, kept whole, but for one the answer names as
+                        // written and has as the row does.
                         Expr::Variable(var) => {
-                            if item.alias.as_ref().is_some_and(|alias| alias != var) {
+                            let renamed = item.alias.as_ref().is_some_and(|alias| alias != var);
+                            if renamed && item.slot.is_none() {
                                 self.use_whole(var);
                             }
                         }
@@ -167,10 +186,11 @@ impl<'a> Uses<'a> {
                 input,
                 group_by,
                 aggregates,
+                ..
             } => {
                 self.op(input)?;
                 for key in group_by {
-                    self.expr(key)?;
+                    self.expr(&key.expr)?;
                 }
                 for aggregate in aggregates {
                     self.expr(&aggregate.arg)?;
@@ -192,6 +212,32 @@ impl<'a> Uses<'a> {
             LogicalOp::CartesianProduct { left, right } => {
                 self.op(left)?;
                 self.op(right)?;
+            }
+            // A SET below a property changes that property where the node is
+            // stored, and its type, constraints and triggers are judged there
+            // too: of the row it reads the values and the property, which the
+            // next items and clauses see it in. Any other item, and a name
+            // only its row tells to bind a node, is not looked into.
+            LogicalOp::Update {
+                input,
+                items,
+                nodes,
+                ..
+            } if nodes.told_by_row.is_empty() => {
+                self.op(input)?;
+                self.changes_nodes = true;
+                for item in items {
+                    let SetItem::PropertyPath {
+                        variable,
+                        path,
+                        expr,
+                    } = item
+                    else {
+                        return None;
+                    };
+                    self.read(variable, path.first()?);
+                    self.expr(expr)?;
+                }
             }
             _ => return None,
         }

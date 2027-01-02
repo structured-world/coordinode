@@ -696,14 +696,16 @@ impl TextIndexRegistry {
     }
 
     /// The nodes whose held state in the index of `(label, property)` does
-    /// not hold at `at`.
+    /// not hold at `at`, in no order the caller may rely on.
     pub fn outside(&self, label: &str, property: &str, at: i64) -> Vec<NodeId> {
-        self.get(label, property)
-            .and_then(|handle| Some(handle.installed.read().ok()?.validities.outside(at)))
-            .unwrap_or_default()
-            .into_iter()
-            .map(NodeId::from_raw)
-            .collect()
+        let Some(handle) = self.get(label, property) else {
+            return Vec::new();
+        };
+        let Ok(installed) = handle.installed.read() else {
+            return Vec::new();
+        };
+        let outside = installed.validities.outside(at);
+        outside.map(NodeId::from_raw).collect()
     }
 
     /// Apply one batch of changes to the index of `(label, property)` in one

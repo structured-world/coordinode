@@ -127,6 +127,59 @@ fn create_normalizes() {
     );
 }
 
+/// A subquery is written as the rest of a statement is: names as the
+/// statement has them, literals as `$`, and what tells two of them apart kept.
+#[test]
+fn a_subquery_keeps_its_pattern_and_its_names() {
+    let of = |inner: &str| {
+        let query = format!("MATCH (a) WHERE EXISTS {{ MATCH {inner} }} RETURN a");
+        normalize_and_fingerprint(&parse(&query).expect(&query)).0
+    };
+    let bodies = [
+        "(a)-[:T]->(b)",
+        "(a)<-[:T]-(b)",
+        "(a)-[:T]-(b)",
+        "(a)-[:U]->(b)",
+        "(a)-[:T*1..2]->(b)",
+        "(a)-[:T]->(b:L)",
+        "(a)-[:T]->(b), (b)-[:T]->(c)",
+        "(a)-[:T]->(b) WHERE b.x = 1",
+        "(a)-[:T]->(b) WHERE b.x > 1",
+        "(a)-[:T]->(b) WHERE (b)-[:T]->(:L)",
+        "(a)-[:T]->(b) WHERE (b)-[:U]->(:L)",
+        "(a)-[:T]->(`b.x`) WHERE `b.x` = 1",
+        "(a)-[:T]->(`b.x`) WHERE b.x = 1",
+    ];
+    let written: Vec<String> = bodies.iter().map(|body| of(body)).collect();
+    for (at, one) in written.iter().enumerate() {
+        assert!(!one.contains('@'), "{one}");
+        assert!(!written[..at].contains(one), "{one}");
+    }
+    assert_eq!(
+        of("(a)-[:T]->(`b.x`) WHERE `b.x`.k = 1"),
+        "MATCH (a) WHERE EXISTS { MATCH (a)-[:T]->(`b.x`) WHERE (`b.x`.k = $) } RETURN a"
+    );
+    assert_eq!(of("(a)-->(b) WHERE b.x = 1"), of("(a)-->(b) WHERE b.x = 2"));
+
+    let of = |returned: &str| {
+        let query = format!("MATCH (a) RETURN {returned} AS k");
+        normalize_and_fingerprint(&parse(&query).expect(&query)).0
+    };
+    assert_eq!(
+        of("[(a)-[:T]->(`b.x`) WHERE `b.x`.k = 1 | `b.x`.k]"),
+        "MATCH (a) RETURN [(a)-[:T]->(`b.x`) WHERE (`b.x`.k = $) | `b.x`.k] AS k"
+    );
+    assert_ne!(of("a.x"), of("`a.x`"));
+    assert_eq!(
+        normalize(&parse("MATCH (a) RETURN a AS `x.y`").expect("a dotted alias")),
+        "MATCH (a) RETURN a AS `x.y`"
+    );
+    assert_eq!(
+        of("COUNT { MATCH (a)-[:T]->(`b.x`) }"),
+        "MATCH (a) RETURN COUNT { MATCH (a)-[:T]->(`b.x`) } AS k"
+    );
+}
+
 /// OPTIONAL MATCH is distinguished from MATCH.
 #[test]
 fn optional_match_distinct() {

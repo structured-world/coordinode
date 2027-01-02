@@ -307,8 +307,8 @@ impl StorageEngine {
         );
         if let Some(membership) = membership {
             let key = INSTALLED_MEMBERSHIP_KEY;
-            let stored = revision::stored(partition, key, membership, self.next_seqno());
-            own.push((key.to_vec(), stored.into_owned()));
+            let stored = revision::stored(partition, key, membership, self.next_seqno())?;
+            own.push((key.to_vec(), stored.to_vec()));
         }
         own.extend(unopened);
         own.sort_by(|a, b| a.0.cmp(&b.0));

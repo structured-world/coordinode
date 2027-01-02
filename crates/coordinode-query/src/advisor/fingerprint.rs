@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 
 use crate::cypher::ast::{
     BinaryOperator, Clause, Direction, EdgePropertyDecl, Expr, ListPredicateKind,
-    MapProjectionItem, NodePattern, Pattern, PatternElement, Query, RelationshipPattern,
-    RemoveItem, ReturnItem, SetItem, StringOp, UnaryOperator,
+    MapProjectionItem, MatchClause, NodePattern, Pattern, PatternElement, Query,
+    RelationshipPattern, RemoveItem, ReturnItem, SetItem, StringOp, UnaryOperator,
 };
 
 /// Normalize an AST query into a canonical string with literals replaced by `$`.
@@ -80,7 +80,7 @@ fn write_optional_expr(buf: &mut String, keyword: &str, expr: Option<&Expr>) {
 
 /// `variable.a.b` for the path `[a, b]`.
 fn write_path(buf: &mut String, variable: &str, path: &[String]) {
-    buf.push_str(variable);
+    write_variable(buf, variable);
     for segment in path {
         buf.push('.');
         buf.push_str(segment);
@@ -126,6 +126,15 @@ fn write_property_declarations(buf: &mut String, properties: &[EdgePropertyDecl]
     buf.push(')');
 }
 
+/// A variable as the statement writes it: one with a dot in backticks, which
+/// tell it from a property.
+fn write_variable(buf: &mut String, name: &str) {
+    let quote = if name.contains('.') { "`" } else { "" };
+    for part in [quote, name, quote] {
+        buf.push_str(part);
+    }
+}
+
 fn write_clause(buf: &mut String, clause: &Clause) {
     match clause {
         Clause::Match(m) => {
@@ -157,7 +166,7 @@ fn write_clause(buf: &mut String, clause: &Clause) {
             buf.push_str("UNWIND ");
             write_expr(buf, &u.expr);
             buf.push_str(" AS ");
-            buf.push_str(&u.variable);
+            write_variable(buf, &u.variable);
         }
         Clause::OrderBy(items) => {
             buf.push_str("ORDER BY ");
@@ -216,11 +225,11 @@ fn write_clause(buf: &mut String, clause: &Clause) {
         }
         Clause::AttachDocument(ad) => {
             buf.push_str("ATTACH (");
-            buf.push_str(&ad.source_variable);
+            write_variable(buf, &ad.source_variable);
             buf.push_str(")-[:");
             buf.push_str(&ad.edge_type);
             buf.push_str("]->(");
-            buf.push_str(&ad.target_variable);
+            write_variable(buf, &ad.target_variable);
             buf.push_str(") INTO ");
             write_path(buf, &ad.target_property_variable, &ad.target_property_path);
             write_if(buf, ad.transfer.is_some(), " TRANSFER EDGES");
@@ -236,11 +245,11 @@ fn write_clause(buf: &mut String, clause: &Clause) {
         Clause::AlterTrigger(c) => write_named(buf, "ALTER TRIGGER ", &c.name),
         Clause::MergeNodes(mn) => {
             buf.push_str("MERGE NODES (");
-            buf.push_str(&mn.source_a);
+            write_variable(buf, &mn.source_a);
             buf.push_str(", ");
-            buf.push_str(&mn.source_b);
+            write_variable(buf, &mn.source_b);
             buf.push_str(") INTO ");
-            buf.push_str(&mn.target);
+            write_variable(buf, &mn.target);
             // Fingerprint omits conflict/duplicate strategy details — same shape
             // regardless of resolution policy keeps cache hit rates high.
             write_if(buf, mn.transfer_edges.is_some(), " TRANSFER EDGES");
@@ -252,24 +261,24 @@ fn write_clause(buf: &mut String, clause: &Clause) {
         }
         Clause::CloneNode(cn) => {
             buf.push_str("CLONE NODE ");
-            buf.push_str(&cn.source);
+            write_variable(buf, &cn.source);
             buf.push_str(" AS ");
-            buf.push_str(&cn.target);
+            write_variable(buf, &cn.target);
             // Fingerprint keeps only the structural shape: WITH EDGES changes the
             // plan (edge cloning), WITH PROPERTIES / SET details do not.
             write_if(buf, cn.with_edges, " WITH EDGES");
         }
         Clause::RetypeNode(rn) => {
             buf.push_str("RETYPE NODE ");
-            buf.push_str(&rn.variable);
+            write_variable(buf, &rn.variable);
             buf.push_str(" TO ");
             buf.push_str(&rn.label);
         }
         Clause::RedirectEdges(re) => {
             buf.push_str("REDIRECT EDGES FROM ");
-            buf.push_str(&re.source);
+            write_variable(buf, &re.source);
             buf.push_str(" TO ");
-            buf.push_str(&re.target);
+            write_variable(buf, &re.target);
             // Type filter and direction change the plan shape; concrete type
             // names do not (same cache slot regardless of which types).
             write_if(buf, re.edge_types.is_some(), " TYPES");
@@ -405,7 +414,7 @@ fn write_clause(buf: &mut String, clause: &Clause) {
         Clause::DropTable(c) => write_named(buf, "DROP TABLE ", &c.name),
         Clause::Foreach(fc) => {
             buf.push_str("FOREACH (");
-            buf.push_str(&fc.variable);
+            write_variable(buf, &fc.variable);
             buf.push_str(" IN ");
             write_expr(buf, &fc.list);
             buf.push_str(" | ");
@@ -439,17 +448,23 @@ fn write_patterns(buf: &mut String, patterns: &[Pattern]) {
 }
 
 fn write_pattern(buf: &mut String, pattern: &Pattern) {
+    if let Some(path) = &pattern.path_variable {
+        write_variable(buf, path);
+        buf.push_str(" = ");
+    }
+    write_if(buf, pattern.shortest_path, "shortestPath(");
     for elem in &pattern.elements {
         match elem {
             PatternElement::Node(n) => write_node_pattern(buf, n),
             PatternElement::Relationship(r) => write_relationship_pattern(buf, r),
         }
     }
+    write_if(buf, pattern.shortest_path, ")");
 }
 
 fn write_node_pattern(buf: &mut String, node: &NodePattern) {
     buf.push('(');
-    buf.push_str(node.variable.as_deref().unwrap_or_default());
+    write_variable(buf, node.variable.as_deref().unwrap_or_default());
     for label in &node.labels {
         buf.push(':');
         buf.push_str(label);
@@ -463,7 +478,7 @@ fn write_relationship_pattern(buf: &mut String, rel: &RelationshipPattern) {
         Direction::Incoming => "<-[",
         Direction::Outgoing | Direction::Both => "-[",
     });
-    buf.push_str(rel.variable.as_deref().unwrap_or_default());
+    write_variable(buf, rel.variable.as_deref().unwrap_or_default());
     write_if(buf, !rel.rel_types.is_empty(), ":");
     write_joined(buf, &rel.rel_types, "|", |buf, rel_type| {
         buf.push_str(rel_type);
@@ -507,7 +522,7 @@ fn write_return_items(buf: &mut String, items: &[ReturnItem]) {
         write_expr(buf, &item.expr);
         if let Some(alias) = &item.alias {
             buf.push_str(" AS ");
-            buf.push_str(alias);
+            write_variable(buf, alias);
         }
     });
 }
@@ -519,7 +534,7 @@ fn write_remove_item(buf: &mut String, item: &RemoveItem) {
         }
         RemoveItem::PropertyPath { variable, path } => write_path(buf, variable, path),
         RemoveItem::Label { variable, label } => {
-            buf.push_str(variable);
+            write_variable(buf, variable);
             buf.push(':');
             buf.push_str(label);
         }
@@ -564,22 +579,30 @@ fn write_set_items(buf: &mut String, items: &[SetItem]) {
                 buf.push(')');
             }
             SetItem::AddLabel { variable, label } => {
-                buf.push_str(variable);
+                write_variable(buf, variable);
                 buf.push(':');
                 buf.push_str(label);
             }
             SetItem::ReplaceProperties { variable, expr } => {
-                buf.push_str(variable);
+                write_variable(buf, variable);
                 buf.push_str(" = ");
                 write_expr(buf, expr);
             }
             SetItem::MergeProperties { variable, expr } => {
-                buf.push_str(variable);
+                write_variable(buf, variable);
                 buf.push_str(" += ");
                 write_expr(buf, expr);
             }
         }
     }
+}
+
+/// `<keyword> { MATCH <patterns>[ WHERE <predicate>]` of a subquery, left open.
+fn write_subquery(buf: &mut String, keyword: &str, body: &MatchClause) {
+    buf.push_str(keyword);
+    buf.push_str(" { MATCH ");
+    write_patterns(buf, &body.patterns);
+    write_optional_expr(buf, " WHERE ", body.where_clause.as_ref());
 }
 
 /// Write an expression to the canonical string.
@@ -595,7 +618,7 @@ fn write_expr(buf: &mut String, expr: &Expr) {
             buf.push('$');
             buf.push_str(name);
         }
-        Expr::Variable(name) => buf.push_str(name),
+        Expr::Variable(name) => write_variable(buf, name),
         Expr::Star => buf.push('*'),
 
         Expr::PropertyAccess { expr, property } => {
@@ -695,8 +718,9 @@ fn write_expr(buf: &mut String, expr: &Expr) {
             });
             buf.push('}');
         }
-        Expr::PatternPredicate(_) => {
+        Expr::PatternPredicate(pattern) => {
             buf.push_str("PATTERN_PRED");
+            write_pattern(buf, pattern);
         }
         Expr::Subscript { expr, index } => {
             write_expr(buf, expr);
@@ -713,33 +737,30 @@ fn write_expr(buf: &mut String, expr: &Expr) {
             buf.push(']');
         }
         Expr::ExistsSubquery(mc) => {
-            // The inner pattern + WHERE must distinguish the plan-cache key, so
-            // fold the whole sub-clause in (Debug is structurally exact — two
-            // different EXISTS bodies never collide to one key).
-            buf.push_str("EXISTS");
-            buf.push_str(&format!("{mc:?}"));
+            write_subquery(buf, "EXISTS", mc);
+            buf.push_str(" }");
         }
         Expr::CountSubquery(mc) => {
-            buf.push_str("COUNT");
-            buf.push_str(&format!("{mc:?}"));
+            write_subquery(buf, "COUNT", mc);
+            buf.push_str(" }");
         }
         Expr::CollectSubquery { match_clause, expr } => {
-            buf.push_str("COLLECT");
-            buf.push_str(&format!("{match_clause:?}"));
+            write_subquery(buf, "COLLECT", match_clause);
+            buf.push_str(" RETURN ");
             write_expr(buf, expr);
+            buf.push_str(" }");
         }
         Expr::PatternComprehension {
             pattern,
             where_clause,
             map,
         } => {
-            // Inner pattern distinguishes the plan-cache key — fold it in via
-            // Debug (structurally exact), then the WHERE and projection.
-            buf.push_str("PCOMP");
-            buf.push_str(&format!("{pattern:?}"));
+            buf.push('[');
+            write_pattern(buf, pattern);
             write_optional_expr(buf, " WHERE ", where_clause.as_deref());
             buf.push_str(" | ");
             write_expr(buf, map);
+            buf.push(']');
         }
         Expr::ListComprehension {
             var,
@@ -748,7 +769,7 @@ fn write_expr(buf: &mut String, expr: &Expr) {
             map,
         } => {
             buf.push('[');
-            buf.push_str(var);
+            write_variable(buf, var);
             buf.push_str(" IN ");
             write_expr(buf, list);
             write_optional_expr(buf, " WHERE ", pred.as_deref());
@@ -767,7 +788,7 @@ fn write_expr(buf: &mut String, expr: &Expr) {
                 ListPredicateKind::None => "none(",
                 ListPredicateKind::Single => "single(",
             });
-            buf.push_str(var);
+            write_variable(buf, var);
             buf.push_str(" IN ");
             write_expr(buf, list);
             buf.push_str(" WHERE ");
@@ -782,11 +803,11 @@ fn write_expr(buf: &mut String, expr: &Expr) {
             expr,
         } => {
             buf.push_str("reduce(");
-            buf.push_str(acc);
+            write_variable(buf, acc);
             buf.push('=');
             write_expr(buf, init);
             buf.push_str(", ");
-            buf.push_str(var);
+            write_variable(buf, var);
             buf.push_str(" IN ");
             write_expr(buf, list);
             buf.push_str(" | ");

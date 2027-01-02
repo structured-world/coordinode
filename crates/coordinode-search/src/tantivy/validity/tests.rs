@@ -25,7 +25,9 @@ fn outside_is_the_complement_of_contains() {
             .filter(|(_, validity)| !validity.contains(at))
             .map(|(node, _)| *node)
             .collect();
-        assert_eq!(held.outside(at), expected, "at {at}");
+        let mut outside: Vec<u64> = held.outside(at).collect();
+        outside.sort_unstable();
+        assert_eq!(outside, expected, "at {at}");
     }
 }
 
@@ -36,11 +38,11 @@ fn a_new_interval_replaces_the_old_one() {
     let mut held = Validities::default();
     held.set(7, span(Some(10), Some(20)));
     held.set(7, span(Some(20), Some(30)));
-    assert_eq!(held.outside(15), vec![7]);
-    assert!(held.outside(25).is_empty());
+    assert_eq!(held.outside(15).collect::<Vec<_>>(), [7]);
+    assert_eq!(held.outside(25).next(), None);
     assert_eq!(held.first_end(), Some(30));
     held.set(7, Validity::ALWAYS);
-    assert!(held.outside(5).is_empty());
+    assert_eq!(held.outside(5).next(), None);
     assert_eq!(held.first_end(), None);
 }
 

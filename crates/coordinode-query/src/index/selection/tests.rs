@@ -48,7 +48,10 @@ fn a_failed_look_wakes_the_waiting() {
     changes.looked(false);
     assert_eq!(changes.seen(), seen);
     changes.looked(true);
-    assert!(changes.wait_past(seen, core::time::Duration::ZERO, None) > seen);
+    assert!(changes.seen() > seen);
+    let parked = coordinode_core::wait::parks();
+    changes.wait_past(seen, None, None, None);
+    assert_eq!(coordinode_core::wait::parks(), parked, "it does not park");
 }
 
 /// A read is repeated once, and only when the store could not be read: what

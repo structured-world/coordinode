@@ -27,6 +27,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use coordinode_core::wait::Changes;
+
 /// Lifecycle state of a vector index.
 ///
 /// Pure data type — produced by [`HealthSignal::snapshot`], consumed by every
@@ -143,6 +145,9 @@ const STATE_HANDED_OVER: u32 = 3;
 /// * `offline_reason: Mutex<Option<String>>` — only touched on transition
 ///   to/from `Offline`. Locked from the search path only in the rare
 ///   `Offline` branch; locked from the build path only on transition.
+/// * `turned: Changes`: moved when the index turns ready or offline, the two
+///   a reader blocked on a build waits for. Never touched by a search of a
+///   ready index, by progress or by the watermark.
 #[derive(Debug)]
 pub struct HealthSignal {
     state: AtomicU32,
@@ -150,6 +155,7 @@ pub struct HealthSignal {
     indexed_hlc: AtomicU64,
     claimed_unbuilt: AtomicU64,
     offline_reason: Mutex<Option<String>>,
+    turned: Changes,
 }
 
 impl HealthSignal {
@@ -162,6 +168,7 @@ impl HealthSignal {
             indexed_hlc: AtomicU64::new(0),
             claimed_unbuilt: AtomicU64::new(0),
             offline_reason: Mutex::new(None),
+            turned: Changes::default(),
         })
     }
 
@@ -174,6 +181,7 @@ impl HealthSignal {
             indexed_hlc: AtomicU64::new(0),
             claimed_unbuilt: AtomicU64::new(0),
             offline_reason: Mutex::new(None),
+            turned: Changes::default(),
         })
     }
 
@@ -209,6 +217,12 @@ impl HealthSignal {
     /// Whether the index is `Ready`, by the lifecycle discriminant alone.
     pub fn is_ready(&self) -> bool {
         decode(self.state.load(Ordering::SeqCst)).0 == STATE_READY
+    }
+
+    /// The turns to ready and to offline: what a reader waiting for the end
+    /// of a build waits on.
+    pub fn turned(&self) -> &Changes {
+        &self.turned
     }
 
     /// The current freshness watermark (every write at or below it is in the
@@ -260,6 +274,7 @@ impl HealthSignal {
         if let Ok(mut g) = self.offline_reason.lock() {
             *g = None;
         }
+        self.turned.changed();
     }
 
     /// Hand maintenance of a rebuilding index to its writers: the scan is
@@ -293,8 +308,11 @@ impl HealthSignal {
                 Ordering::Acquire,
             )
             .is_ok();
-        if turned && let Ok(mut g) = self.offline_reason.lock() {
-            *g = None;
+        if turned {
+            if let Ok(mut g) = self.offline_reason.lock() {
+                *g = None;
+            }
+            self.turned.changed();
         }
         turned
     }
@@ -320,6 +338,7 @@ impl HealthSignal {
         self.state
             .store(encode(STATE_OFFLINE, 0), Ordering::Release);
         self.eta_ms.store(0, Ordering::Relaxed);
+        self.turned.changed();
     }
 }
 
@@ -333,6 +352,7 @@ impl Default for HealthSignal {
             indexed_hlc: AtomicU64::new(0),
             claimed_unbuilt: AtomicU64::new(0),
             offline_reason: Mutex::new(None),
+            turned: Changes::default(),
         }
     }
 }

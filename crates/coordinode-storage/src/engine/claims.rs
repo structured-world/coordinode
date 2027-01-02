@@ -137,7 +137,7 @@ impl ClaimRegistry {
                     let wait = self
                         .next_attempt
                         .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    let timed_out = crate::engine::wait::park(
+                    let timed_out = coordinode_core::wait::park(
                         &mut reg,
                         |reg, waker| {
                             reg.waiters.insert(wait, waker);

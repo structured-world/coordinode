@@ -19,11 +19,16 @@
 //! the caller already holds the appropriate write authority (leader,
 //! valid revision number, …).
 
-use coordinode_core::budget::{MemoryCharge, QueryBudget};
+use coordinode_core::budget::{
+    MemoryCharge, QueryBudget, push_charged, reserve_charged, tree_bytes,
+};
+use coordinode_core::graph::doc_delta::EncodedLen;
 use coordinode_core::graph::intern::validate_name_len;
 use coordinode_core::schema::definition::{
-    EdgeTypeSchema, ImplicationOutcomes, LabelSchema, decode_label_binding_history_commit,
-    encode_constraint_name_key, encode_edge_type_current_revision_key, encode_edge_type_schema_key,
+    DeclaredImplications, EDGE_TYPE_CURRENT_REVISION_KEY_PREFIX, EDGE_TYPE_SCHEMA_KEY_PREFIX,
+    EdgeTypeIdentity, EdgeTypeSchema, ImplicationOutcomes, LabelSchema, RowFacts,
+    decode_label_binding_history_commit, encode_constraint_name_key,
+    encode_edge_type_current_revision_key, encode_edge_type_schema_key,
     encode_label_binding_history_prefix, encode_label_current_revision_key,
     encode_label_schema_key,
 };
@@ -40,6 +45,11 @@ use coordinode_storage::engine::partition::Partition;
 use coordinode_storage::engine::transaction::Transaction;
 
 use crate::error::{StoreError, StoreResult};
+use crate::index::WriteBudget;
+
+/// The prefix of the name bindings of labels, the name after it
+/// ([`encode_label_current_revision_key`]).
+const LABEL_BINDING_PREFIX: &[u8] = b"schema:current_revision:label:";
 
 /// Layer 4 schema store: typed read/write of label and edge type
 /// schemas, hiding revision indirection and partition keys.
@@ -172,25 +182,55 @@ pub trait SchemaStore {
     // MVCC mode). Same revision-indirection contract as the engine variants.
 
     /// Load the current label schema through a transaction (tracked read).
-    fn load_label_txn(&self, txn: &mut Transaction, name: &str)
-    -> StoreResult<Option<LabelSchema>>;
+    /// `charge` pays for the definition before it is decoded, and is left with
+    /// what the one returned holds; `None` for a caller held to no budget.
+    ///
+    /// # Errors
+    ///
+    /// A storage or decode failure, or [`StoreError::Budget`] with nothing
+    /// decoded and the charge as it was.
+    fn load_label_txn(
+        &self,
+        txn: &mut Transaction,
+        name: &str,
+        charge: Option<&mut MemoryCharge<'_>>,
+    ) -> StoreResult<Option<LabelSchema>>;
 
     /// Load the label schema as committed now, to write its next revision
     /// in `txn`: the commit is conditioned on that schema still being the
     /// current one, so a change committed in between refuses it rather than
     /// being overwritten. `StorageError::Conflict` while the commit that made
-    /// the current one is still being applied: to be run again.
+    /// the current one is still being applied: to be run again. `charge` pays
+    /// for the definition as in [`Self::load_label_txn`].
     fn load_label_for_update_txn(
         &self,
         txn: &mut Transaction,
         name: &str,
+        charge: Option<&mut MemoryCharge<'_>>,
     ) -> StoreResult<Option<LabelSchema>>;
 
-    /// Load the current edge type schema through a transaction (tracked read).
+    /// The revision of the definition [`Self::load_label_for_update_txn`]
+    /// would load, `None` without one, on the same condition: for a writer
+    /// that already holds the definition it changes and asks only whether
+    /// that one is still current. The definition is not read.
+    fn label_revision_for_update_txn(
+        &self,
+        txn: &mut Transaction,
+        name: &str,
+    ) -> StoreResult<Option<u64>>;
+
+    /// Load the current edge type schema through a transaction (tracked
+    /// read). `charge` pays for the definition as in
+    /// [`Self::load_label_txn`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load_label_txn`].
     fn load_edge_type_txn(
         &self,
         txn: &mut Transaction,
         name: &str,
+        charge: Option<&mut MemoryCharge<'_>>,
     ) -> StoreResult<Option<EdgeTypeSchema>>;
 
     /// As [`Self::load_label_for_update_txn`], for an edge type.
@@ -198,6 +238,7 @@ pub trait SchemaStore {
         &self,
         txn: &mut Transaction,
         name: &str,
+        charge: Option<&mut MemoryCharge<'_>>,
     ) -> StoreResult<Option<EdgeTypeSchema>>;
 
     /// Persist a label schema (body + current-revision pointer) on the
@@ -243,7 +284,7 @@ pub trait SchemaStore {
     /// the name under another identity, since none was live there, and a
     /// write of this transaction that first used the label bound it outside
     /// the transaction, after its view was taken.
-    fn label_id_txn(&self, txn: &mut Transaction, name: &str) -> StoreResult<Option<LabelId>>;
+    fn label_id_txn(&self, txn: &Transaction, name: &str) -> StoreResult<Option<LabelId>>;
 
     /// Whether the transaction itself declared or dropped the label `name`:
     /// what the name is bound to is then the transaction's to say, not the
@@ -262,8 +303,14 @@ pub trait SchemaStore {
     /// that id. An identity record is written once, so the store's latest
     /// names an identity bound after the transaction's view as truly. A
     /// dropped label's identity keeps its name, so a record written before
-    /// the drop still reads with it.
-    fn label_name_txn(&self, txn: &mut Transaction, id: LabelId) -> StoreResult<Option<String>>;
+    /// the drop still reads with it. `charge` pays for the name before it is
+    /// copied out, and is left with its bytes.
+    fn label_name_txn(
+        &self,
+        txn: &Transaction,
+        id: LabelId,
+        charge: Option<&mut MemoryCharge<'_>>,
+    ) -> StoreResult<Option<String>>;
 
     /// [`Self::label_id_txn`] at the latest committed state, for readers
     /// without a transaction.
@@ -290,8 +337,12 @@ pub trait SchemaStore {
     /// a definition, each once, in name order. Read at the latest committed
     /// state: a type is known before a relationship of it is stored, so the
     /// list names the type of every relationship a view taken before holds,
-    /// and of every one a running transaction staged.
-    fn list_edge_type_names(&self) -> StoreResult<Vec<String>>;
+    /// and of every one a running transaction staged. `charge`, a statement's,
+    /// pays for each name before it is copied.
+    fn list_edge_type_names(
+        &self,
+        charge: Option<&mut MemoryCharge<'_>>,
+    ) -> StoreResult<Vec<String>>;
 
     /// The label that holds the constraint `name`, read through the
     /// transaction; `None` when no label has a constraint of that name.
@@ -375,11 +426,13 @@ impl<'a> LocalSchemaStore<'a> {
 
     /// Resolve a declaration in an already pinned read view. Does not choose
     /// a fresh snapshot or wait for unrelated commits. The caller retains
-    /// the view and records schema dependencies if it later writes.
+    /// the view and records schema dependencies if it later writes. `charge`
+    /// pays for the definition as in [`SchemaStore::load_label_txn`].
     pub fn load_label_at(
         &self,
         snapshot: coordinode_storage::engine::StorageSnapshot,
         name: &str,
+        charge: Option<&mut MemoryCharge<'_>>,
     ) -> StoreResult<Option<LabelSchema>> {
         let pointer_key = encode_label_current_revision_key(name);
         let Some(binding) = self
@@ -395,13 +448,63 @@ impl<'a> LocalSchemaStore<'a> {
             return Ok(None);
         }
         let schema_key = encode_label_schema_key(binding.id, revision);
-        let Some(schema_bytes) =
-            self.engine
-                .snapshot_get(&snapshot, Partition::Schema, &schema_key)?
+        self.engine
+            .with_snapshot_value(&snapshot, Partition::Schema, &schema_key, |body| {
+                let body = body.ok_or_else(|| missing_revision(name, revision))?;
+                decode_label_charged(name, revision, body, charge).map(Some)
+            })?
+    }
+
+    /// How the instances of edge type `name` are told apart, as `txn` reads the
+    /// catalog, its own declarations included: `keep` takes what it needs of
+    /// it, lent, and pays for that by the charge it is given. `None` for a type
+    /// without a definition. The rest of the definition is neither decoded nor
+    /// copied; [`SchemaStore::load_edge_type_txn`] gives it whole.
+    ///
+    /// # Errors
+    ///
+    /// A storage or decode failure; the budget of `charge` refuses the keys of
+    /// the definition; what `keep` refuses.
+    pub fn edge_type_identity_txn<T>(
+        &self,
+        txn: &mut Transaction,
+        name: &str,
+        charge: &mut MemoryCharge<'_>,
+        keep: impl FnOnce(EdgeTypeIdentity<'_>, &mut MemoryCharge<'_>) -> StoreResult<T>,
+    ) -> StoreResult<Option<T>> {
+        // One key after the other, each looked up among the transaction's own
+        // writes by a copy of it.
+        let mut keys = charge.empty_like();
+        // A revision is written after a ':' in no more than twenty digits.
+        let around = EDGE_TYPE_CURRENT_REVISION_KEY_PREFIX
+            .len()
+            .max(EDGE_TYPE_SCHEMA_KEY_PREFIX.len() + 1 + 20);
+        keys.grow(2 * (around + name.len()) as u64)?;
+        Self::with_edge_type_body_txn(txn, name, |revision, body| {
+            let identity = EdgeTypeSchema::identity_from_msgpack(body)
+                .map_err(|e| undecodable_edge_type_body(name, revision, &e))?;
+            keep(identity, charge)
+        })
+    }
+
+    /// `read` of the encoded definition in force of edge type `name` and its
+    /// revision, as `txn` reads the catalog; `None` for a type without one.
+    fn with_edge_type_body_txn<T>(
+        txn: &mut Transaction,
+        name: &str,
+        read: impl FnOnce(u64, &[u8]) -> StoreResult<T>,
+    ) -> StoreResult<Option<T>> {
+        let pointer_key = encode_edge_type_current_revision_key(name);
+        let Some(revision) = Self::load_revision_pointer_txn(txn, &pointer_key, "edge type")?
         else {
-            return Err(missing_revision(name, revision));
+            return Ok(None);
         };
-        decode_label_body(name, revision, &schema_bytes).map(Some)
+        drop(pointer_key);
+        let schema_key = encode_edge_type_schema_key(name, revision);
+        txn.read_with(Partition::Schema, &schema_key, |body| {
+            let body = body.ok_or_else(|| missing_edge_type_revision(name, revision))?;
+            read(revision, body).map(Some)
+        })?
     }
 
     /// The identity `name` is bound to as `snapshot` reads it; when it has no
@@ -465,7 +568,7 @@ impl<'a> LocalSchemaStore<'a> {
             });
         };
         let schema = match self.label_id_at(snapshot, &name)? {
-            Some(bound) if bound == id => self.load_label_at(snapshot, &name)?,
+            Some(bound) if bound == id => self.load_label_at(snapshot, &name, None)?,
             _ => None,
         };
         Ok((name, schema))
@@ -493,51 +596,112 @@ impl<'a> LocalSchemaStore<'a> {
         String,
         Option<coordinode_core::schema::definition::ImplicationFacts>,
     )> {
-        let Some(name) = self.engine.get(Partition::Schema, &label_id_key(id))? else {
-            return Err(StoreError::Decode {
-                kind: "label identity",
-                message: format!("label {id} has no identity record"),
-            });
-        };
-        charge(name.len())?;
-        let name = decode_label_name(id, name.to_vec())?;
-        if self.label_id_at(snapshot, &name)? != Some(id) {
-            return Ok((name, None));
-        }
+        let name = self.label_name_charged(id, charge)?;
         let pointer_key = encode_label_current_revision_key(&name);
-        let Some(binding) = self
+        let binding = self
             .engine
             .snapshot_get(&snapshot, Partition::Schema, &pointer_key)?
             .map(|bytes| decode_binding(&name, &bytes))
-            .transpose()?
-        else {
+            .transpose()?;
+        // A name not bound to `id` in the snapshot has no definition of it.
+        let Some(revision) = binding.and_then(|binding| declared_revision_of(binding, id)) else {
             return Ok((name, None));
         };
-        let revision = binding.declared_revision();
-        if revision == 0 {
-            return Ok((name, None));
-        }
-        let Some(body) = self.engine.snapshot_get(
+        let facts = self.engine.with_snapshot_value(
             &snapshot,
             Partition::Schema,
-            &encode_label_schema_key(binding.id, revision),
-        )?
-        else {
-            return Err(missing_revision(&name, revision));
-        };
-        let bound =
-            LabelSchema::implication_facts_bound(&body).map_err(|e| StoreError::Decode {
-                kind: "label schema",
-                message: format!("decode failed for '{name}' rev {revision}: {e}"),
-            })?;
-        charge(bound)?;
-        let facts = LabelSchema::implication_facts_from_msgpack(&body, candidate).map_err(|e| {
-            StoreError::Decode {
-                kind: "label schema",
-                message: format!("decode failed for '{name}' rev {revision}: {e}"),
-            }
-        })?;
+            &encode_label_schema_key(id, revision),
+            |body| decode_facts_charged(&name, revision, body, candidate, charge),
+        )??;
         Ok((name, Some(facts)))
+    }
+
+    /// The name label `id` was allocated for, passed to `charge` before the
+    /// one copy made of it.
+    fn label_name_charged(
+        &self,
+        id: LabelId,
+        charge: &mut dyn FnMut(usize) -> StoreResult<()>,
+    ) -> StoreResult<String> {
+        self.engine
+            .with_latest_value(Partition::Schema, &label_id_key(id), |name| {
+                let Some(name) = name else {
+                    return Err(StoreError::Decode {
+                        kind: "label identity",
+                        message: format!("label {id} has no identity record"),
+                    });
+                };
+                charge(name.len())?;
+                decode_label_name(id, name, None)
+            })?
+    }
+
+    /// [`SchemaStore::label_name`], `charge` paying for the name before it is
+    /// copied out and left with its bytes.
+    ///
+    /// # Errors
+    ///
+    /// As [`SchemaStore::label_name`], and the budget's refusal.
+    pub fn read_label_name(
+        &self,
+        id: LabelId,
+        charge: Option<&mut MemoryCharge<'_>>,
+    ) -> StoreResult<Option<String>> {
+        self.engine
+            .with_latest_value(Partition::Schema, &label_id_key(id), |stored| {
+                stored
+                    .map(|name| decode_label_name(id, name, charge))
+                    .transpose()
+            })?
+    }
+
+    /// Whether `matches` holds for any declared label, given its name and how
+    /// its rows are kept, by the catalog as committed now. The definitions
+    /// are read at one view and where the store holds them: none is copied
+    /// or decoded, so however long they are they take none of `budget`'s
+    /// memory. Each label counts as one unit of its work.
+    ///
+    /// # Errors
+    ///
+    /// A storage or decode failure, or the budget's stop.
+    pub fn any_label(
+        &self,
+        budget: &coordinode_core::budget::QueryBudget,
+        matches: impl Fn(&str, RowFacts) -> bool,
+    ) -> StoreResult<bool> {
+        let (view, _pin) = self.pin_catalog_view();
+        let mut work = coordinode_core::budget::BatchedWork::new(budget);
+        for guard in
+            self.engine
+                .snapshot_prefix_iter(&view, Partition::Schema, LABEL_BINDING_PREFIX)?
+        {
+            let (key, binding) = guard.into_inner()?;
+            work.add(1)?;
+            let Ok(name) = std::str::from_utf8(&key[LABEL_BINDING_PREFIX.len()..]) else {
+                tracing::warn!("skipping a non-UTF8 label name in the catalog");
+                continue;
+            };
+            let binding = decode_binding(name, &binding)?;
+            let revision = binding.declared_revision();
+            // A name bound without a declaration has no definition.
+            if revision == 0 {
+                continue;
+            }
+            let body = encode_label_schema_key(binding.id, revision);
+            let facts =
+                self.engine
+                    .with_snapshot_value(&view, Partition::Schema, &body, |body| {
+                        let body = body.ok_or_else(|| missing_revision(name, revision))?;
+                        LabelSchema::row_facts_from_msgpack(body)
+                            .map_err(|e| undecodable_label_body(name, revision, &e))
+                    })??;
+            if matches(name, facts) {
+                work.finish()?;
+                return Ok(true);
+            }
+        }
+        work.finish()?;
+        Ok(false)
     }
 
     /// What label name `name` was bound to at system time `known_at`: the
@@ -601,7 +765,7 @@ impl<'a> LocalSchemaStore<'a> {
             kind: "label binding history",
             message: format!("the binding of '{name}' at {commit_ts} does not decode"),
         })?;
-        self.definition_bound_by(name, binding)
+        self.definition_bound_by(name, binding, None)
     }
 
     /// The commit that last changed the definition of label `name`; zero when
@@ -648,12 +812,13 @@ impl<'a> LocalSchemaStore<'a> {
         &self,
         name: &str,
         binding: LabelBinding,
+        charge: Option<&mut MemoryCharge<'_>>,
     ) -> StoreResult<Option<LabelSchema>> {
         let revision = binding.declared_revision();
         if revision == 0 {
             return Ok(None);
         }
-        self.revision_body(name, binding.id, revision)?
+        self.revision_body(name, binding.id, revision, charge)?
             .ok_or_else(|| missing_revision(name, revision))
             .map(Some)
     }
@@ -665,11 +830,14 @@ impl<'a> LocalSchemaStore<'a> {
         name: &str,
         id: LabelId,
         revision: u64,
+        charge: Option<&mut MemoryCharge<'_>>,
     ) -> StoreResult<Option<LabelSchema>> {
+        let key = encode_label_schema_key(id, revision);
         self.engine
-            .get(Partition::Schema, &encode_label_schema_key(id, revision))?
-            .map(|body| decode_label_body(name, revision, &body))
-            .transpose()
+            .with_latest_value(Partition::Schema, &key, |body| {
+                body.map(|body| decode_label_charged(name, revision, body, charge))
+                    .transpose()
+            })?
     }
 
     /// The definition `binding`, the latest of `name`, names. Read past every
@@ -686,12 +854,15 @@ impl<'a> LocalSchemaStore<'a> {
         &self,
         name: &str,
         binding: LabelBinding,
+        mut charge: Option<&mut MemoryCharge<'_>>,
     ) -> StoreResult<Option<LabelSchema>> {
         let revision = binding.declared_revision();
         if revision == 0 {
             return Ok(None);
         }
-        if let Some(definition) = self.revision_body(name, binding.id, revision)? {
+        if let Some(definition) =
+            self.revision_body(name, binding.id, revision, charge.as_deref_mut())?
+        {
             return Ok(Some(definition));
         }
         // A view holds only commits applied whole.
@@ -707,27 +878,110 @@ impl<'a> LocalSchemaStore<'a> {
             .transpose()?;
         if viewed == Some(binding) {
             // Applied since the body was looked for, or damaged.
-            return self.load_label_at(view, name);
+            return self.load_label_at(view, name, charge);
         }
         Err(coordinode_storage::error::StorageError::Conflict.into())
+    }
+
+    /// Read what `name` is bound to for a change of its definition in `txn`
+    /// with `read`, given the binding and whether it is `txn`'s own; the
+    /// commit is conditioned on a stored one once `read` succeeded.
+    fn read_for_update_txn<T>(
+        &self,
+        txn: &mut Transaction,
+        name: &str,
+        read: impl FnOnce(&mut Transaction, LabelBinding, bool) -> StoreResult<Option<T>>,
+    ) -> StoreResult<Option<T>> {
+        let pointer_key = encode_label_current_revision_key(name);
+        // What the transaction made of the label itself is what it changes
+        // next; the condition on the stored definition stands from its first
+        // change.
+        if txn.buffered(Partition::Schema, &pointer_key).is_some() {
+            return match binding_at_key(txn, name, &pointer_key)? {
+                Some(binding) => read(txn, binding, true),
+                None => Ok(None),
+            };
+        }
+        // Every change of a label's schema writes its pointer. Its value and
+        // version are of one write, the latest: a view would stay below a
+        // commit in flight and give the definition before one already made.
+        let stored = self
+            .engine
+            .get_conditioned(Partition::Schema, &pointer_key)?;
+        let version = stored.as_ref().map(|(_, version)| *version);
+        let binding = stored
+            .map(|(bytes, _)| decode_binding(name, &bytes))
+            .transpose()?;
+        let current = match binding {
+            Some(binding) => read(txn, binding, false)?,
+            None => None,
+        };
+        // A name bound implicitly (its first use, or the binding the caller
+        // published before declaring it) carries no definition: the
+        // declaration builds on that binding as read, even when it was
+        // written after the transaction's snapshot. Any other binding, a
+        // definition above all, is held to the snapshot as every write is.
+        let implicit = binding.is_some_and(|b| b.state == BindingState::Implicit);
+        match version {
+            Some(version) if implicit => {
+                txn.accept_condition_written_at(Partition::Schema, &pointer_key, version)?;
+            }
+            _ => txn.expect_condition(Partition::Schema, &pointer_key, version)?,
+        }
+        Ok(current)
+    }
+
+    /// [`SchemaStore::load_label_txn`] for a reader that only borrows the
+    /// transaction: the definition with what a commit comes to depend on by
+    /// having read it, which the reader states once it can.
+    ///
+    /// # Errors
+    ///
+    /// As [`SchemaStore::load_label_txn`].
+    pub fn read_label_txn(
+        &self,
+        txn: &Transaction,
+        name: &str,
+        charge: Option<&mut MemoryCharge<'_>>,
+    ) -> StoreResult<(Option<LabelSchema>, LabelDependence)> {
+        let declared = declared_label_txn(txn, name)?;
+        let mut dependence = LabelDependence {
+            revision: declared.depends_on,
+            candidate: None,
+        };
+        let Some((schema_key, revision)) = declared.body else {
+            return Ok((None, dependence));
+        };
+        let schema = txn.read_with(Partition::Schema, &schema_key, |body| {
+            let body = body.ok_or_else(|| missing_revision(name, revision))?;
+            decode_label_charged(name, revision, body, charge)
+        })??;
+        if !declared.own_pointer && schema.candidate().is_some() {
+            dependence.candidate = Some(revision);
+        }
+        Ok((Some(schema), dependence))
     }
 
     /// The definition label name `name` was bound to at system time
     /// `known_at`, read from its binding history and the revision that names:
     /// `None` when the name was bound to no definition then (an implicit or
     /// retired binding), and `Ok(None)` too when no commit had bound it.
+    /// `charge` pays for the revision found, whatever the current one takes, as
+    /// in [`SchemaStore::load_label_txn`].
     ///
     /// # Errors
     ///
-    /// A storage failure, a history record or body that does not decode, or
-    /// a binding naming a revision whose body is missing.
+    /// A storage failure, a history record or body that does not decode, a
+    /// binding naming a revision whose body is missing, or the budget's
+    /// refusal.
     pub fn load_label_known_at(
         &self,
         name: &str,
         known_at: coordinode_core::txn::timestamp::Timestamp,
+        charge: Option<&mut MemoryCharge<'_>>,
     ) -> StoreResult<Option<LabelSchema>> {
         match self.binding_known_at(name, known_at)? {
-            Some(binding) => self.definition_bound_by(name, binding),
+            Some(binding) => self.definition_bound_by(name, binding, charge),
             None => Ok(None),
         }
     }
@@ -753,42 +1007,22 @@ impl<'a> LocalSchemaStore<'a> {
         String,
         Option<coordinode_core::schema::definition::ImplicationFacts>,
     )> {
-        let Some(name) = self.engine.get(Partition::Schema, &label_id_key(id))? else {
-            return Err(StoreError::Decode {
-                kind: "label identity",
-                message: format!("label {id} has no identity record"),
-            });
-        };
-        charge(name.len())?;
-        let name = decode_label_name(id, name.to_vec())?;
+        let name = self.label_name_charged(id, charge)?;
         let Some(binding) = self.binding_known_at(&name, known_at)? else {
             return Err(StoreError::HistoryUncovered {
                 what: format!("the binding of label '{name}' at {}", known_at.as_raw()),
             });
         };
-        if binding.live_id() != Some(id) {
+        let Some(revision) = declared_revision_of(binding, id) else {
             return Ok((name, None));
-        }
-        let revision = binding.declared_revision();
-        if revision == 0 {
-            return Ok((name, None));
-        }
+        };
         // A revision's body is written once and kept, so the newest view
         // holds the one bound then.
-        let Some(body) = self.engine.get(
+        let facts = self.engine.with_latest_value(
             Partition::Schema,
-            &encode_label_schema_key(binding.id, revision),
-        )?
-        else {
-            return Err(missing_revision(&name, revision));
-        };
-        let decode_error = |e: rmp_serde::decode::Error| StoreError::Decode {
-            kind: "label schema",
-            message: format!("decode failed for '{name}' rev {revision}: {e}"),
-        };
-        charge(LabelSchema::implication_facts_bound(&body).map_err(decode_error)?)?;
-        let facts =
-            LabelSchema::implication_facts_from_msgpack(&body, false).map_err(decode_error)?;
+            &encode_label_schema_key(id, revision),
+            |body| decode_facts_charged(&name, revision, body, false, charge),
+        )??;
         Ok((name, Some(facts)))
     }
 
@@ -858,7 +1092,7 @@ impl<'a> LocalSchemaStore<'a> {
                     message: format!("{} bytes past the identity prefix", key.len()),
                 });
             };
-            out.push((id, decode_label_name(id, value.to_vec())?));
+            out.push((id, decode_label_name(id, &value, None)?));
         }
         Ok(out)
     }
@@ -900,19 +1134,25 @@ impl<'a> LocalSchemaStore<'a> {
             return Ok(true);
         }
         let revision = binding.declared_revision();
+        let mut paid = budget.empty_charge();
         let next = if revision == 0 {
             None
         } else {
             let body = encode_label_schema_key(binding.id, revision);
-            match txn.get(Partition::Schema, &body)? {
-                Some(body) => Some(decode_label_body(name, revision, &body)?),
-                None => return Ok(false),
+            let stored = txn.read_with(Partition::Schema, &body, |body| {
+                body.map(|body| decode_label_charged(name, revision, body, Some(&mut paid)))
+                    .transpose()
+            })??;
+            if stored.is_none() {
+                return Ok(false);
             }
+            stored
         };
         let previous = match bound {
-            Some(bound) => definition_txn(txn, name, bound)?,
+            Some(bound) => implications_txn(txn, name, bound, &mut paid)?,
             None => None,
         };
+        let previous = previous.as_ref().map(ImplicationOutcomes::declared);
         let was = bound.and_then(|b| b.live_id());
         let becomes = binding.live_id();
         if let Some(was) = was
@@ -923,7 +1163,7 @@ impl<'a> LocalSchemaStore<'a> {
                     return Ok(true);
                 }
                 claim_implying_types_complete(txn, was);
-                stage_implied_by(self.engine, txn, was, previous.as_ref(), None)?;
+                stage_implied_by(self.engine, txn, was, previous, None)?;
                 txn.put(Partition::Schema, &key, &binding.encode())?;
                 txn.note_schema_change();
                 return Ok(true);
@@ -933,16 +1173,17 @@ impl<'a> LocalSchemaStore<'a> {
             claim_implying_types_complete(txn, was);
             claim_implication_change(txn, was);
             claim_implication_change(txn, becomes);
-            stage_implied_by(self.engine, txn, was, previous.as_ref(), None)?;
+            stage_implied_by(self.engine, txn, was, previous, None)?;
         }
         // Raw, as every record of a dump: the history of what a name was
         // bound to covers the bindings made here, not the dump's.
         txn.put(Partition::Schema, &key, &binding.encode())?;
         txn.note_schema_change();
         if let Some(becomes) = becomes {
-            let previous = previous.as_ref().filter(|_| was == Some(becomes));
+            let previous = previous.filter(|_| was == Some(becomes));
             bind_implied_as_dumped(self, txn, next.as_ref(), dumped)?;
-            stage_implied_by(self.engine, txn, becomes, previous, next.as_ref())?;
+            let next = next.as_ref().map(LabelSchema::declared_implications);
+            stage_implied_by(self.engine, txn, becomes, previous, next)?;
         }
         if next.is_some() {
             claim_publication(txn, name, revision);
@@ -987,7 +1228,13 @@ impl<'a> LocalSchemaStore<'a> {
             {
                 let next = decode(body)?;
                 bind_implied_as_dumped(self, txn, Some(&next), dumped)?;
-                stage_implied_by(self.engine, txn, binding.id, Some(&previous), Some(&next))?;
+                stage_implied_by(
+                    self.engine,
+                    txn,
+                    binding.id,
+                    Some(previous.declared_implications()),
+                    Some(next.declared_implications()),
+                )?;
                 claim_publication(txn, &previous.name, binding.revision);
             }
         }
@@ -1080,12 +1327,48 @@ fn decode_revision_pointer(kind: &'static str, bytes: &[u8]) -> StoreResult<u64>
     Ok(u64::from_be_bytes(revision))
 }
 
-/// The definition of edge type `name` from its stored body at `revision`.
-fn decode_edge_type_body(name: &str, revision: u64, body: &[u8]) -> StoreResult<EdgeTypeSchema> {
-    EdgeTypeSchema::from_msgpack(body).map_err(|e| StoreError::Decode {
+/// The definition of edge type `name` from its stored body at `revision`,
+/// paid for as [`decode_label_charged`] pays for a label's.
+fn decode_edge_type_charged(
+    name: &str,
+    revision: u64,
+    body: &[u8],
+    charge: Option<&mut MemoryCharge<'_>>,
+) -> StoreResult<EdgeTypeSchema> {
+    let decode = || {
+        EdgeTypeSchema::from_msgpack(body)
+            .map_err(|e| undecodable_edge_type_body(name, revision, &e))
+    };
+    let Some(charge) = charge else {
+        return decode();
+    };
+    let bound = EdgeTypeSchema::decode_bound(body) as u64;
+    charge.grow(bound)?;
+    let decoded = decode();
+    // What is decoded holds no more than the decoding took.
+    let held = decoded.as_ref().map_or(0, EdgeTypeSchema::held_bytes);
+    charge.shrink(bound - held);
+    decoded
+}
+
+/// The pointer of edge type `name` naming a revision that is not stored.
+fn missing_edge_type_revision(name: &str, revision: u64) -> StoreError {
+    StoreError::Decode {
         kind: "edge type schema",
-        message: format!("decode failed for '{name}' rev {revision}: {e}"),
-    })
+        message: format!("pointer for '{name}' references missing revision {revision}"),
+    }
+}
+
+/// The encoded definition of an edge type cannot be read.
+fn undecodable_edge_type_body(
+    name: &str,
+    revision: u64,
+    error: &impl core::fmt::Display,
+) -> StoreError {
+    StoreError::Decode {
+        kind: "edge type schema",
+        message: format!("decode failed for '{name}' rev {revision}: {error}"),
+    }
 }
 
 /// State that `txn` makes `revision` the schema of `label` (`0` removes it).
@@ -1127,33 +1410,100 @@ fn missing_revision(name: &str, revision: u64) -> StoreError {
     }
 }
 
-/// A stored label definition.
-fn decode_label_body(name: &str, revision: u64, bytes: &[u8]) -> StoreResult<LabelSchema> {
-    LabelSchema::from_msgpack(bytes).map_err(|e| StoreError::Decode {
-        kind: "label schema",
-        message: format!("decode failed for '{name}' rev {revision}: {e}"),
-    })
+/// The revision `binding` declares for `id`, or `None` when it is bound to
+/// another identity or to one without a definition.
+fn declared_revision_of(binding: LabelBinding, id: LabelId) -> Option<u64> {
+    let revision = binding.declared_revision();
+    (binding.live_id() == Some(id) && revision != 0).then_some(revision)
 }
 
-/// The encoded definition `schema`.
-fn encode_label_body(schema: &LabelSchema) -> StoreResult<Vec<u8>> {
-    schema.to_msgpack().map_err(|e| StoreError::Decode {
+/// What revision `revision` of label `name` implies, from its stored `body`,
+/// in force or with its candidate in force. A bound of what is decoded is
+/// passed to `charge` before it is.
+fn decode_facts_charged(
+    name: &str,
+    revision: u64,
+    body: Option<&[u8]>,
+    candidate: bool,
+    charge: &mut dyn FnMut(usize) -> StoreResult<()>,
+) -> StoreResult<coordinode_core::schema::definition::ImplicationFacts> {
+    let body = body.ok_or_else(|| missing_revision(name, revision))?;
+    let undecodable = |e| StoreError::Decode {
+        kind: "label schema",
+        message: format!("decode failed for '{name}' rev {revision}: {e}"),
+    };
+    charge(LabelSchema::implication_facts_bound(body).map_err(undecodable)?)?;
+    LabelSchema::implication_facts_from_msgpack(body, candidate).map_err(undecodable)
+}
+
+/// A stored label definition.
+fn decode_label_body(name: &str, revision: u64, bytes: &[u8]) -> StoreResult<LabelSchema> {
+    LabelSchema::from_msgpack(bytes).map_err(|e| undecodable_label_body(name, revision, &e))
+}
+
+/// [`decode_label_body`] with `charge` paying for the definition before it is
+/// decoded, and left with what the one returned holds. Refused, or with a body
+/// that does not decode, the charge is as it was.
+fn decode_label_charged(
+    name: &str,
+    revision: u64,
+    bytes: &[u8],
+    charge: Option<&mut MemoryCharge<'_>>,
+) -> StoreResult<LabelSchema> {
+    let Some(charge) = charge else {
+        return decode_label_body(name, revision, bytes);
+    };
+    let bound = LabelSchema::decode_bound(bytes) as u64;
+    charge.grow(bound)?;
+    let decoded = decode_label_body(name, revision, bytes);
+    // What is decoded holds no more than the decoding took.
+    let held = decoded.as_ref().map_or(0, LabelSchema::held_bytes);
+    charge.shrink(bound - held);
+    decoded
+}
+
+/// A stored label definition that does not decode.
+fn undecodable_label_body(name: &str, revision: u64, e: &rmp_serde::decode::Error) -> StoreError {
+    StoreError::Decode {
+        kind: "label schema",
+        message: format!("decode failed for '{name}' rev {revision}: {e}"),
+    }
+}
+
+/// What the stored definition `body` implies, `charge` paying for the names
+/// before they are taken out of it.
+fn decode_implications_charged(
+    name: &str,
+    revision: u64,
+    body: &[u8],
+    charge: &mut MemoryCharge<'_>,
+) -> StoreResult<ImplicationOutcomes> {
+    let undecodable = |e| undecodable_label_body(name, revision, &e);
+    let bound = LabelSchema::implication_facts_bound(body).map_err(undecodable)?;
+    charge.grow(bound as u64)?;
+    LabelSchema::implication_outcomes_from_msgpack(body).map_err(undecodable)
+}
+
+/// The encoded definition `schema`, paid for by `charge` before it is made.
+fn encode_label_body(schema: &LabelSchema, charge: &mut MemoryCharge<'_>) -> StoreResult<Vec<u8>> {
+    let unencodable = |e| StoreError::Decode {
         kind: "label schema",
         message: format!("encode '{}': {e}", schema.name),
-    })
+    };
+    let len = schema.encoded_len().map_err(unencodable)?;
+    charge.grow(len as u64)?;
+    let mut body = Vec::with_capacity(len);
+    rmp_serde::encode::write(&mut body, schema).map_err(unencodable)?;
+    Ok(body)
 }
 
 /// The binding of `name` as `txn` sees it.
-fn binding_txn(txn: &mut Transaction, name: &str) -> StoreResult<Option<LabelBinding>> {
+fn binding_txn(txn: &Transaction, name: &str) -> StoreResult<Option<LabelBinding>> {
     binding_at_key(txn, name, &encode_label_current_revision_key(name))
 }
 
 /// [`binding_txn`] for a caller that already holds the binding's key.
-fn binding_at_key(
-    txn: &mut Transaction,
-    name: &str,
-    key: &[u8],
-) -> StoreResult<Option<LabelBinding>> {
+fn binding_at_key(txn: &Transaction, name: &str, key: &[u8]) -> StoreResult<Option<LabelBinding>> {
     // Decoded where the stored value is held: no copy of it is made.
     txn.read_with(Partition::Schema, key, |bytes| {
         bytes.map(|bytes| decode_binding(name, bytes)).transpose()
@@ -1176,8 +1526,36 @@ struct DeclaredLabel {
     depends_on: Option<u64>,
 }
 
+/// What the commit of a transaction that read a label's definition depends on,
+/// for the reader to state with [`Self::note`] once it can change the
+/// transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a definition read without its dependence lets a write land under a changed one"]
+pub struct LabelDependence {
+    /// The revision read from the store, `0` for no definition; `None` for
+    /// what the transaction staged itself.
+    revision: Option<u64>,
+    /// The revision whose candidate a write is held to as well.
+    candidate: Option<u64>,
+}
+
+impl LabelDependence {
+    /// State it on `txn`, which read label `name`: for the interpretation of
+    /// what it writes from then on.
+    pub fn note(self, txn: &mut Transaction, name: &str) {
+        if let Some(revision) = self.revision {
+            txn.note_label_schema_read(name, revision);
+        }
+        // A write under a schema whose candidate is being proved is held to
+        // the candidate as well, since the proof never sees it.
+        if let Some(revision) = self.candidate {
+            txn.note_label_candidate_read(name, revision);
+        }
+    }
+}
+
 /// Find the definition of label `name` that `txn` sees.
-fn declared_label_txn(txn: &mut Transaction, name: &str) -> StoreResult<DeclaredLabel> {
+fn declared_label_txn(txn: &Transaction, name: &str) -> StoreResult<DeclaredLabel> {
     let pointer_key = encode_label_current_revision_key(name);
     // A schema this attempt staged itself is covered by its own
     // activation; one it read from the store is what its writes are
@@ -1293,15 +1671,9 @@ fn implication_outcomes_txn(
     let Some((schema_key, revision)) = declared.body else {
         return Ok(None);
     };
-    let decode_error = |e: rmp_serde::decode::Error| StoreError::Decode {
-        kind: "label schema",
-        message: format!("decode failed for '{name}' rev {revision}: {e}"),
-    };
     let implications = txn.read_with(Partition::Schema, &schema_key, |body| {
         let body = body.ok_or_else(|| missing_revision(name, revision))?;
-        let bound = LabelSchema::implication_facts_bound(body).map_err(decode_error)?;
-        charge.grow(bound as u64)?;
-        LabelSchema::implication_outcomes_from_msgpack(body).map_err(decode_error)
+        decode_implications_charged(name, revision, body, charge)
     })??;
     // As for the whole definition: a write under a candidate being proved is
     // held to it as well.
@@ -1371,14 +1743,17 @@ fn stage_label_definition(
     txn: &mut Transaction,
     schema: &LabelSchema,
 ) -> StoreResult<()> {
-    let body = encode_label_body(schema)?;
+    let budget = WriteBudget::of(txn);
+    let mut encoded = budget.get().empty_charge();
+    let body = encode_label_body(schema, &mut encoded)?;
     // The binding is read as allocation reads the newest identity: past the
     // transaction's view when the name was bound since (a first use binds it
     // outside any transaction). Reading the two at different points could
     // give one name a second identity.
     let bound = binding_txn(txn, &schema.name)?;
+    let mut paid = budget.get().empty_charge();
     let previous = match bound {
-        Some(binding) => definition_txn(txn, &schema.name, binding)?,
+        Some(binding) => implications_txn(txn, &schema.name, binding, &mut paid)?,
         None => None,
     };
     let live = live_or_stored_id(engine, txn, &schema.name, bound)?;
@@ -1391,52 +1766,87 @@ fn stage_label_definition(
         &encode_label_schema_key(id, schema.schema_revision),
         &body,
     )?;
+    // Staged, the transaction holds and pays for a copy of its own.
+    drop(body);
+    drop(encoded);
     let binding = LabelBinding {
         id,
         revision: schema.schema_revision,
         state: BindingState::Declared,
     };
     bind_name_txn(txn, &schema.name, binding)?;
-    stage_implied_by(engine, txn, id, previous.as_ref(), Some(schema))
+    let previous = previous.as_ref().map(ImplicationOutcomes::declared);
+    stage_implied_by(
+        engine,
+        txn,
+        id,
+        previous,
+        Some(schema.declared_implications()),
+    )
 }
 
 /// The definition `binding` of `name` names, as `txn` sees it; `None` for a
-/// binding that declares nothing.
+/// binding that declares nothing. `charge` pays for it as in
+/// [`decode_label_charged`].
 fn definition_txn(
     txn: &mut Transaction,
     name: &str,
     binding: LabelBinding,
+    charge: Option<&mut MemoryCharge<'_>>,
 ) -> StoreResult<Option<LabelSchema>> {
     let revision = binding.declared_revision();
     if revision == 0 {
         return Ok(None);
     }
-    let body = txn
-        .get(
-            Partition::Schema,
-            &encode_label_schema_key(binding.id, revision),
-        )?
-        .ok_or_else(|| missing_revision(name, revision))?;
-    decode_label_body(name, revision, &body).map(Some)
+    let key = encode_label_schema_key(binding.id, revision);
+    txn.read_with(Partition::Schema, &key, |body| {
+        let body = body.ok_or_else(|| missing_revision(name, revision))?;
+        decode_label_charged(name, revision, body, charge).map(Some)
+    })?
+}
+
+/// What the definition [`definition_txn`] gives implies: the names alone are
+/// taken out of it, and paid for before they are.
+fn implications_txn(
+    txn: &mut Transaction,
+    name: &str,
+    binding: LabelBinding,
+    charge: &mut MemoryCharge<'_>,
+) -> StoreResult<Option<ImplicationOutcomes>> {
+    let revision = binding.declared_revision();
+    if revision == 0 {
+        return Ok(None);
+    }
+    let key = encode_label_schema_key(binding.id, revision);
+    txn.read_with(Partition::Schema, &key, |body| {
+        let body = body.ok_or_else(|| missing_revision(name, revision))?;
+        decode_implications_charged(name, revision, body, charge).map(Some)
+    })?
 }
 
 /// What replacing `previous` by `next` changes among a type's recorded
 /// implications: each label with the state its record gets, `None` where the
 /// record goes. An implication both hold in the same state is not among them.
+/// `charge` pays for the comparison and the list, and is left with both.
 fn changed_implications<'a>(
-    previous: Option<&'a LabelSchema>,
-    next: Option<&'a LabelSchema>,
-) -> Vec<(&'a str, Option<ImplicationState>)> {
-    let mut before = previous.map(LabelSchema::implications).unwrap_or_default();
-    let mut changed: Vec<_> = next
-        .map(LabelSchema::implications)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(label, state)| before.remove(label) != Some(*state))
-        .map(|(label, state)| (label, Some(state)))
-        .collect();
+    previous: Option<DeclaredImplications<'a>>,
+    next: Option<DeclaredImplications<'a>>,
+    charge: &mut MemoryCharge<'_>,
+) -> StoreResult<Vec<(&'a str, Option<ImplicationState>)>> {
+    for declared in [&previous, &next].into_iter().flatten() {
+        charge.grow(tree_bytes::<&str, ImplicationState>(declared.names()))?;
+    }
+    let mut before = previous.map(|p| p.states()).unwrap_or_default();
+    let after = next.map(|n| n.states()).unwrap_or_default();
+    let mut changed = Vec::new();
+    for (label, state) in after {
+        if before.remove(label) != Some(state) {
+            push_charged(&mut changed, (label, Some(state)), charge)?;
+        }
+    }
+    reserve_charged(&mut changed, before.len(), charge)?;
     changed.extend(before.into_keys().map(|label| (label, None)));
-    changed
+    Ok(changed)
 }
 
 /// Stage the reverse implication records of type `child` as its definition
@@ -1447,11 +1857,13 @@ fn stage_implied_by(
     engine: &StorageEngine,
     txn: &mut Transaction,
     child: LabelId,
-    previous: Option<&LabelSchema>,
-    next: Option<&LabelSchema>,
+    previous: Option<DeclaredImplications<'_>>,
+    next: Option<DeclaredImplications<'_>>,
 ) -> StoreResult<()> {
     let store = LocalSchemaStore::new(engine);
-    for (label, state) in changed_implications(previous, next) {
+    let budget = WriteBudget::of(txn);
+    let mut paid = budget.get().empty_charge();
+    for (label, state) in changed_implications(previous, next, &mut paid)? {
         let parent = match state {
             Some(state) => {
                 let parent = store.bind_label_txn(txn, label)?;
@@ -1586,7 +1998,8 @@ fn bind_implied_as_dumped(
     let Some(schema) = schema else {
         return Ok(());
     };
-    for implied in schema.implications().into_keys() {
+    // One both lists name is bound the second time it comes.
+    for implied in schema.declared_implications().labels() {
         if store.label_id_txn(txn, implied)?.is_some() {
             continue;
         }
@@ -1631,26 +2044,44 @@ fn bind_name_txn(txn: &mut Transaction, name: &str, binding: LabelBinding) -> St
     Ok(())
 }
 
-/// The name an identity record holds.
-fn decode_label_name(id: LabelId, bytes: Vec<u8>) -> StoreResult<String> {
-    String::from_utf8(bytes).map_err(|e| StoreError::Decode {
+/// The name an identity record holds, `charge` paying for it before it is
+/// copied out.
+fn decode_label_name(
+    id: LabelId,
+    bytes: &[u8],
+    charge: Option<&mut MemoryCharge<'_>>,
+) -> StoreResult<String> {
+    let name = core::str::from_utf8(bytes).map_err(|e| StoreError::Decode {
         kind: "label identity",
         message: format!("name of label {id}: {e}"),
-    })
+    })?;
+    if let Some(charge) = charge {
+        charge.grow(name.len() as u64)?;
+    }
+    Ok(name.to_owned())
 }
 
-/// The stored body of edge type `schema`. A definition whose identity is
-/// unresolved, or is not what its properties resolve to, gives its writers no
-/// key shape to agree on, so every writer of the definition refuses it here.
-fn edge_type_body(schema: &EdgeTypeSchema) -> StoreResult<Vec<u8>> {
-    // A declared type is not registered before its first relationship, so its
-    // name is judged here for those too.
+/// Whether edge type `schema` may be stored, asked by every writer of a
+/// definition. One whose identity is unresolved, or is not what its properties
+/// resolve to, gives its writers no key shape to agree on. A declared type is
+/// not registered before its first relationship, so its name is judged here
+/// for those too.
+fn check_storable(schema: &EdgeTypeSchema) -> StoreResult<()> {
     validate_graph_names(GraphNameKind::RelationshipType, &[schema.name.as_str()])?;
-    schema.check_identity().map_err(StoreError::Invariant)?;
-    schema.to_msgpack().map_err(|e| StoreError::Decode {
+    schema.check_identity().map_err(StoreError::Invariant)
+}
+
+/// The stored body of edge type `schema`.
+fn edge_type_body(schema: &EdgeTypeSchema) -> StoreResult<Vec<u8>> {
+    check_storable(schema)?;
+    schema.to_msgpack().map_err(|e| unencodable(schema, &e))
+}
+
+fn unencodable(schema: &EdgeTypeSchema, e: &rmp_serde::encode::Error) -> StoreError {
+    StoreError::Decode {
         kind: "edge type schema",
         message: format!("encode '{}': {e}", schema.name),
-    })
+    }
 }
 
 /// The writes that keep edge type `schema`'s cardinality profile beside its
@@ -1827,7 +2258,7 @@ impl LocalSchemaStore<'_> {
             };
             // A corrupt or missing body is a real failure; a name bound
             // without a declaration (revision 0) carries no schema to list.
-            out.extend(self.load_label_at(view, name)?);
+            out.extend(self.load_label_at(view, name, None)?);
         }
         Ok(out)
     }
@@ -1851,17 +2282,19 @@ impl LocalSchemaStore<'_> {
                 );
                 continue;
             };
-            out.extend(self.load_edge_type_at(view, name)?);
+            out.extend(self.load_edge_type_at(view, name, None)?);
         }
         Ok(out)
     }
 
     /// The edge type schema `name` as the view at `snapshot` holds it, its
-    /// pointer and body read there. The caller holds the view.
+    /// pointer and body read there. The caller holds the view. `charge` pays
+    /// for the definition as in [`SchemaStore::load_edge_type_txn`].
     fn load_edge_type_at(
         &self,
         snapshot: coordinode_storage::engine::StorageSnapshot,
         name: &str,
+        charge: Option<&mut MemoryCharge<'_>>,
     ) -> StoreResult<Option<EdgeTypeSchema>> {
         let pointer_key = encode_edge_type_current_revision_key(name);
         let Some(revision) =
@@ -1870,16 +2303,11 @@ impl LocalSchemaStore<'_> {
             return Ok(None);
         };
         let schema_key = encode_edge_type_schema_key(name, revision);
-        let Some(schema_bytes) =
-            self.engine
-                .snapshot_get(&snapshot, Partition::Schema, &schema_key)?
-        else {
-            return Err(StoreError::Decode {
-                kind: "edge type schema",
-                message: format!("pointer for '{name}' references missing revision {revision}"),
-            });
-        };
-        decode_edge_type_body(name, revision, &schema_bytes).map(Some)
+        self.engine
+            .with_snapshot_value(&snapshot, Partition::Schema, &schema_key, |body| {
+                let body = body.ok_or_else(|| missing_edge_type_revision(name, revision))?;
+                decode_edge_type_charged(name, revision, body, charge).map(Some)
+            })?
     }
 }
 
@@ -1889,20 +2317,25 @@ impl SchemaStore for LocalSchemaStore<'_> {
         // snapshot: a revision committing between two latest-state reads
         // could show its pointer and not yet its body.
         let (view, _pin) = self.pin_catalog_view();
-        self.load_label_at(view, name)
+        self.load_label_at(view, name, None)
     }
 
     fn save_label(&self, schema: &LabelSchema) -> StoreResult<()> {
-        let body = encode_label_body(schema)?;
+        // Held to no budget, as every write of this path.
+        let unbounded = QueryBudget::new(u64::MAX);
+        let mut paid = unbounded.empty_charge();
+        let body = encode_label_body(schema, &mut paid)?;
         // The implied labels are bound first: a batch binds none, and the
         // identity taken below must be past theirs.
         let bound = self.binding(&schema.name)?;
         let previous = match bound {
-            Some(binding) => self.definition_bound_by(&schema.name, binding)?,
+            Some(binding) => self.definition_bound_by(&schema.name, binding, None)?,
             None => None,
         };
         let mut implied_by = Vec::new();
-        for (label, state) in changed_implications(previous.as_ref(), Some(schema)) {
+        let previous = previous.as_ref().map(LabelSchema::declared_implications);
+        let next = Some(schema.declared_implications());
+        for (label, state) in changed_implications(previous, next, &mut paid)? {
             implied_by.push((self.bind_label(label)?, state));
         }
         let mut batch = WriteBatch::new(self.engine);
@@ -1950,7 +2383,7 @@ impl SchemaStore for LocalSchemaStore<'_> {
     fn load_edge_type(&self, name: &str) -> StoreResult<Option<EdgeTypeSchema>> {
         // One snapshot for the pointer and the body, as in `load_label`.
         let (snapshot, _pin) = self.pin_catalog_view();
-        self.load_edge_type_at(snapshot, name)
+        self.load_edge_type_at(snapshot, name, None)
     }
 
     fn save_edge_type(&self, schema: &EdgeTypeSchema) -> StoreResult<()> {
@@ -2000,94 +2433,54 @@ impl SchemaStore for LocalSchemaStore<'_> {
         &self,
         txn: &mut Transaction,
         name: &str,
+        charge: Option<&mut MemoryCharge<'_>>,
     ) -> StoreResult<Option<LabelSchema>> {
-        let declared = declared_label_txn(txn, name)?;
-        if let Some(revision) = declared.depends_on {
-            txn.note_label_schema_read(name, revision);
-        }
-        let Some((schema_key, revision)) = declared.body else {
-            return Ok(None);
-        };
-        let Some(schema_bytes) = txn.get(Partition::Schema, &schema_key)? else {
-            return Err(missing_revision(name, revision));
-        };
-        let schema = decode_label_body(name, revision, &schema_bytes)?;
-        // A write under a schema whose candidate is being proved is held to
-        // the candidate as well, since the proof never sees it.
-        if !declared.own_pointer && schema.candidate().is_some() {
-            txn.note_label_candidate_read(name, revision);
-        }
-        Ok(Some(schema))
+        let (schema, dependence) = self.read_label_txn(txn, name, charge)?;
+        dependence.note(txn, name);
+        Ok(schema)
     }
 
     fn load_label_for_update_txn(
         &self,
         txn: &mut Transaction,
         name: &str,
+        charge: Option<&mut MemoryCharge<'_>>,
     ) -> StoreResult<Option<LabelSchema>> {
-        let pointer_key = encode_label_current_revision_key(name);
-        // What the transaction made of the label itself is what it changes
-        // next; the condition on the stored definition stands from its first
-        // change.
-        if txn.buffered(Partition::Schema, &pointer_key).is_some() {
-            return match binding_at_key(txn, name, &pointer_key)? {
-                Some(binding) => definition_txn(txn, name, binding),
-                None => Ok(None),
-            };
-        }
-        // Every change of a label's schema writes its pointer. Its value and
-        // version are of one write, the latest: a view would stay below a
-        // commit in flight and give the definition before one already made.
-        let read = self
-            .engine
-            .get_conditioned(Partition::Schema, &pointer_key)?;
-        let version = read.as_ref().map(|(_, version)| *version);
-        let binding = read
-            .map(|(bytes, _)| decode_binding(name, &bytes))
-            .transpose()?;
-        let current = match binding {
-            Some(binding) => self.latest_definition(name, binding)?,
-            None => None,
-        };
-        // A name bound implicitly (its first use, or the binding the caller
-        // published before declaring it) carries no definition: the
-        // declaration builds on that binding as read, even when it was
-        // written after the transaction's snapshot. Any other binding, a
-        // definition above all, is held to the snapshot as every write is.
-        let implicit = binding.is_some_and(|b| b.state == BindingState::Implicit);
-        match version {
-            Some(version) if implicit => {
-                txn.accept_condition_written_at(Partition::Schema, &pointer_key, version)?;
+        self.read_for_update_txn(txn, name, |txn, binding, own| {
+            if own {
+                definition_txn(txn, name, binding, charge)
+            } else {
+                self.latest_definition(name, binding, charge)
             }
-            _ => txn.expect_condition(Partition::Schema, &pointer_key, version)?,
-        }
-        Ok(current)
+        })
+    }
+
+    fn label_revision_for_update_txn(
+        &self,
+        txn: &mut Transaction,
+        name: &str,
+    ) -> StoreResult<Option<u64>> {
+        self.read_for_update_txn(txn, name, |_, binding, _| {
+            Ok(Some(binding.declared_revision()).filter(|revision| *revision != 0))
+        })
     }
 
     fn load_edge_type_txn(
         &self,
         txn: &mut Transaction,
         name: &str,
+        charge: Option<&mut MemoryCharge<'_>>,
     ) -> StoreResult<Option<EdgeTypeSchema>> {
-        let pointer_key = encode_edge_type_current_revision_key(name);
-        let Some(revision) = Self::load_revision_pointer_txn(txn, &pointer_key, "edge type")?
-        else {
-            return Ok(None);
-        };
-        let schema_key = encode_edge_type_schema_key(name, revision);
-        let Some(schema_bytes) = txn.get(Partition::Schema, &schema_key)? else {
-            return Err(StoreError::Decode {
-                kind: "edge type schema",
-                message: format!("pointer for '{name}' references missing revision {revision}"),
-            });
-        };
-        decode_edge_type_body(name, revision, &schema_bytes).map(Some)
+        Self::with_edge_type_body_txn(txn, name, |revision, body| {
+            decode_edge_type_charged(name, revision, body, charge)
+        })
     }
 
     fn load_edge_type_for_update_txn(
         &self,
         txn: &mut Transaction,
         name: &str,
+        mut charge: Option<&mut MemoryCharge<'_>>,
     ) -> StoreResult<Option<EdgeTypeSchema>> {
         const POINTER: &str = "edge type revision pointer";
         let pointer_key = encode_edge_type_current_revision_key(name);
@@ -2103,14 +2496,20 @@ impl SchemaStore for LocalSchemaStore<'_> {
         };
         let revision = decode_revision_pointer(POINTER, &pointer)?;
         let schema_key = encode_edge_type_schema_key(name, revision);
-        if let Some(body) = self.engine.get(Partition::Schema, &schema_key)? {
-            return decode_edge_type_body(name, revision, &body).map(Some);
+        let latest = self
+            .engine
+            .with_latest_value(Partition::Schema, &schema_key, |body| {
+                let paid = charge.as_deref_mut();
+                body.map(|body| decode_edge_type_charged(name, revision, body, paid))
+            })?;
+        if let Some(definition) = latest {
+            return definition.map(Some);
         }
         // A view holds only commits applied whole.
         let (view, _pin) = self.pin_catalog_view();
         if self.load_revision_pointer(&view, &pointer_key, POINTER)? == Some(revision) {
             // Applied since the body was looked for, or damaged.
-            return self.load_edge_type_at(view, name);
+            return self.load_edge_type_at(view, name, charge);
         }
         Err(coordinode_storage::error::StorageError::Conflict.into())
     }
@@ -2155,8 +2554,11 @@ impl SchemaStore for LocalSchemaStore<'_> {
             }
             // What the type implied goes with it. A type implying this label
             // refuses the drop where the commit decides.
-            let previous = definition_txn(txn, name, binding)?;
-            stage_implied_by(self.engine, txn, binding.id, previous.as_ref(), None)?;
+            let budget = WriteBudget::of(txn);
+            let mut paid = budget.get().empty_charge();
+            let previous = implications_txn(txn, name, binding, &mut paid)?;
+            let previous = previous.as_ref().map(ImplicationOutcomes::declared);
+            stage_implied_by(self.engine, txn, binding.id, previous, None)?;
             let retired = LabelBinding {
                 state: BindingState::Retired,
                 ..binding
@@ -2168,7 +2570,7 @@ impl SchemaStore for LocalSchemaStore<'_> {
         Ok(())
     }
 
-    fn label_id_txn(&self, txn: &mut Transaction, name: &str) -> StoreResult<Option<LabelId>> {
+    fn label_id_txn(&self, txn: &Transaction, name: &str) -> StoreResult<Option<LabelId>> {
         let bound = binding_txn(txn, name)?;
         live_or_stored_id(self.engine, txn, name, bound)
     }
@@ -2193,12 +2595,22 @@ impl SchemaStore for LocalSchemaStore<'_> {
         Ok(id)
     }
 
-    fn label_name_txn(&self, txn: &mut Transaction, id: LabelId) -> StoreResult<Option<String>> {
-        match txn.get(Partition::Schema, &label_id_key(id))? {
-            Some(bytes) => decode_label_name(id, bytes).map(Some),
+    fn label_name_txn(
+        &self,
+        txn: &Transaction,
+        id: LabelId,
+        mut charge: Option<&mut MemoryCharge<'_>>,
+    ) -> StoreResult<Option<String>> {
+        let seen = txn.read_with(Partition::Schema, &label_id_key(id), |stored| {
+            stored
+                .map(|name| decode_label_name(id, name, charge.as_deref_mut()))
+                .transpose()
+        })??;
+        match seen {
+            Some(name) => Ok(Some(name)),
             // Written once, so the latest record names an identity bound
             // after the transaction's view just as truly.
-            None => self.label_name(id),
+            None => self.read_label_name(id, charge),
         }
     }
 
@@ -2207,10 +2619,7 @@ impl SchemaStore for LocalSchemaStore<'_> {
     }
 
     fn label_name(&self, id: LabelId) -> StoreResult<Option<String>> {
-        self.engine
-            .get(Partition::Schema, &label_id_key(id))?
-            .map(|bytes| decode_label_name(id, bytes.to_vec()))
-            .transpose()
+        self.read_label_name(id, None)
     }
 
     fn save_edge_type_txn(
@@ -2220,7 +2629,7 @@ impl SchemaStore for LocalSchemaStore<'_> {
     ) -> StoreResult<()> {
         use coordinode_core::graph::cardinality::encode_cardinality_profile_key;
 
-        let body = edge_type_body(schema)?;
+        check_storable(schema)?;
         let profile_key = encode_cardinality_profile_key(&schema.name);
         let previous = txn.get(Partition::Schema, &profile_key)?;
         let profile = profile_writes(previous.as_deref(), schema)?;
@@ -2234,7 +2643,15 @@ impl SchemaStore for LocalSchemaStore<'_> {
             None => txn.delete(Partition::Schema, &profile_key)?,
         }
         let schema_key = encode_edge_type_schema_key(&schema.name, schema.schema_revision);
-        txn.put(Partition::Schema, &schema_key, &body)?;
+        // Encoded once, into the buffer the transaction keeps, after it is
+        // paid for.
+        let mut told = EncodedLen(0);
+        rmp_serde::encode::write(&mut told, schema).map_err(|e| unencodable(schema, &e))?;
+        txn.put_encoded(Partition::Schema, &schema_key, told.0, |len| {
+            let mut body = Vec::with_capacity(len);
+            rmp_serde::encode::write(&mut body, schema).map_err(|e| unencodable(schema, &e))?;
+            Ok::<_, StoreError>(body)
+        })?;
         let pointer_key = encode_edge_type_current_revision_key(&schema.name);
         txn.put(
             Partition::Schema,
@@ -2263,9 +2680,13 @@ impl SchemaStore for LocalSchemaStore<'_> {
         )?)
     }
 
-    fn list_edge_type_names(&self) -> StoreResult<Vec<String>> {
+    fn list_edge_type_names(
+        &self,
+        charge: Option<&mut MemoryCharge<'_>>,
+    ) -> StoreResult<Vec<String>> {
         Ok(coordinode_storage::engine::metadata::edge_type_names(
             self.engine,
+            charge,
         )?)
     }
 

@@ -6,6 +6,7 @@
 use coordinode_core::budget::{BudgetStop, QueryCharge};
 use coordinode_core::graph::node::NodeRecord;
 use coordinode_modality::LocalNodeStore;
+use coordinode_storage::engine::transaction::Transaction;
 
 use super::{FindError, Versions};
 
@@ -167,6 +168,30 @@ impl ReadMemory {
             })?;
         self.visiting += held;
         Ok(record)
+    }
+
+    /// Apply to `record`, decoded here last from the row at `key`, the changes
+    /// `txn` has pending for it. Held with the record.
+    pub(super) fn apply_own_deltas(
+        &mut self,
+        txn: &Transaction<'_>,
+        key: &[u8],
+        record: &mut NodeRecord,
+    ) -> Result<(), FindError> {
+        let deltas = txn.node_deltas();
+        if deltas.of(key).next().is_none() {
+            return Ok(());
+        }
+        // The deltas ask the limit for what they take, with nothing kept from
+        // it unused.
+        self.charge.shrink(self.unused());
+        let before = self.charge.bytes();
+        let applied = self
+            .charge
+            .with_charge(|charge| LocalNodeStore::apply_own_deltas(deltas, key, record, charge));
+        // Shrunk by no more than the record held, which is counted here.
+        self.visiting = self.visiting + self.charge.bytes() - before;
+        Ok(applied?)
     }
 
     /// The node being visited is let go of. What it took is there for the

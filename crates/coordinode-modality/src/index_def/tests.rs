@@ -550,6 +550,43 @@ fn a_definition_head_refuses_what_the_definition_refuses() {
     );
 }
 
+/// What a definition holds outside itself is told from its stored form before
+/// it is decoded, whatever it has: names, a filter, the analyzers of its
+/// fields. Bug prevented: the analyzers were left out, so a definition decoded
+/// within a limit held more than was paid for.
+#[test]
+fn a_stored_definition_tells_what_it_will_hold() {
+    let bind = |descriptor: IndexDescriptor| {
+        descriptor.bind(IndexId::from_raw(3), GenerationId::from_raw(4))
+    };
+    let plain = bind(IndexDescriptor::btree("thing_a", "Thing", "a"));
+    let mut analyzed = plain.clone();
+    let mut text = TextIndexConfig::default();
+    for field in 0..100 {
+        let analyzer = "a".repeat(64);
+        text.fields
+            .insert(format!("field_{field}"), TextFieldConfig { analyzer });
+    }
+    analyzed.descriptor.text_config = Some(text);
+    let mut filtered = plain.clone();
+    filtered.descriptor.filter = Some(PartialFilter::PropertyEquals {
+        property: "p".repeat(1000),
+        value: "v".repeat(1000),
+    });
+    filtered.descriptor.owner = Some("o".repeat(1000));
+    for def in [plain, analyzed, filtered] {
+        let bytes = rmp_serde::to_vec(&def).expect("encode");
+        let decoded: IndexDefinition = rmp_serde::from_slice(&bytes).expect("decode");
+        let own = core::mem::size_of::<IndexDefinition>();
+        let told = own + IndexDefinition::decode_bound(&bytes).expect("told");
+        assert!(
+            told as u64 >= decoded.held_bytes(),
+            "{told} told of {}",
+            decoded.held_bytes()
+        );
+    }
+}
+
 /// The scopes read from a stored definition without its descriptor are the
 /// scopes of the whole definition: the same generation, and for every label
 /// and interpretation the same parts, through each state a change of the

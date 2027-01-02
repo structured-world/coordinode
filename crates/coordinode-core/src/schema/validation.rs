@@ -4,8 +4,9 @@
 //! enter the Raft log. Catches type mismatches, NOT NULL violations,
 //! vector dimension errors, and array homogeneity violations.
 
-use std::collections::HashMap;
+use core::borrow::Borrow;
 
+use crate::budget::{BudgetStop, QueryBudget};
 use crate::graph::types::Value;
 use crate::schema::definition::{
     ConstraintKind, EdgeTypeSchema, LabelSchema, NodeConstraint, PropertyDef, PropertyType,
@@ -249,6 +250,22 @@ pub fn validate_members(
     })
 }
 
+/// Memory a check of `value` against `def` takes until it ends, for a query
+/// budget to charge before it: the members of the declared lists are compared
+/// as an ordered copy, made of the value as a document. Nothing for a
+/// definition that declares none.
+pub fn members_check_bytes(value: &Value, def: &PropertyDef) -> u64 {
+    if def.unordered.is_empty() {
+        return 0;
+    }
+    // The ordered copy, and as much again at most to sort its lists in.
+    match value {
+        Value::Document(document) => 2 * crate::graph::types::document_copied_bytes(document),
+        Value::Map(_) | Value::Array(_) => 3 * value.rmpv_bytes(),
+        _ => 0,
+    }
+}
+
 /// Validate a single property value against its definition.
 fn validate_property(
     prop_name: &str,
@@ -328,49 +345,45 @@ fn validate_property(
     Ok(())
 }
 
-/// Validate node properties against a label schema.
+/// Validate the `properties` of a node, by name, against the schema of its
+/// type, telling the first thing they break: a property of another type than
+/// declared (vector dimensions and array elements included), one a strict
+/// schema does not know, a broken constraint, a required property missing.
 ///
-/// Checks:
-/// 1. Each provided property matches its declared type
-/// 2. NOT NULL properties are present and non-null
-/// 3. Vector dimensions match declarations
-/// 4. Array elements are homogeneous
-/// 5. In strict mode, no unschematized properties allowed
+/// Nothing of a value is copied but the lists declared as unordered members,
+/// which are compared as an ordered copy: `budget` pays for it before it is
+/// made. `value_of` finds a property among `properties` by its name: it is
+/// asked for every name the schema constrains.
 ///
-/// `props` maps interned field IDs to values.
-/// `field_names` maps interned field IDs to property names (for error messages).
-pub fn validate_properties(
+/// # Errors
+///
+/// The outer error is the refusal of the budget, or the first one
+/// `properties` yields; the inner one is what the properties break.
+pub fn validate_properties<'v, E: From<BudgetStop>>(
     schema: &LabelSchema,
-    props: &HashMap<u32, Value>,
-    field_names: &HashMap<u32, String>,
-) -> Result<(), Vec<ValidationError>> {
-    let mut errors = Vec::new();
-
-    // Check each provided property against schema
-    for (&field_id, value) in props {
-        let prop_name = field_names
-            .get(&field_id)
-            .map(|s| s.as_str())
-            .unwrap_or("?");
-
-        if let Some(def) = schema.get_property(prop_name) {
-            // Declared property — validate type if mode supports it
+    properties: impl Iterator<Item = Result<(&'v str, &'v Value), E>>,
+    value_of: impl Fn(&str) -> Option<&'v Value>,
+    budget: Option<&QueryBudget>,
+) -> Result<Result<(), ValidationError>, E> {
+    for property in properties {
+        let (name, value) = property?;
+        if let Some(def) = schema.get_property(name) {
+            let _compared = budget
+                .map(|budget| budget.reserve(members_check_bytes(value, def)))
+                .transpose()?;
             let checked = if schema.mode.validates_declared() {
-                validate_property(prop_name, value, def)
+                validate_property(name, value, def)
             } else {
-                validate_members(prop_name, value, def)
+                validate_members(name, value, def)
             };
             if let Err(e) = checked {
-                errors.push(e);
+                return Ok(Err(e));
             }
         } else if schema.mode.rejects_unknown() {
-            // Strict mode: reject undeclared properties
-            errors.push(ValidationError::UnknownProperty {
-                property: prop_name.to_string(),
+            return Ok(Err(ValidationError::UnknownProperty {
+                property: name.to_string(),
                 label: schema.name.clone(),
-            });
-            // VALIDATED mode: undeclared accepted (stored in _extra overflow)
-            // FLEXIBLE mode: all properties accepted without validation
+            }));
         }
     }
 
@@ -380,53 +393,33 @@ pub fn validate_properties(
         .constraints()
         .iter()
         .any(NodeConstraint::checks_each_node)
+        && let Err(e) = check_node_constraints(schema, &value_of)
     {
-        let value_of = |name: &str| {
-            field_names
-                .iter()
-                .find(|(_, n)| n.as_str() == name)
-                .and_then(|(id, _)| props.get(id))
-                .cloned()
-        };
-        if let Err(e) = check_node_constraints(schema, &value_of) {
-            errors.push(e);
-        }
+        return Ok(Err(e));
     }
-
-    // Check NOT NULL for missing properties
-    for (prop_name, def) in &schema.properties {
-        if def.not_null && def.default.is_none() {
-            // Find if this property is provided
-            let provided = field_names
-                .iter()
-                .any(|(id, name)| name == prop_name && props.contains_key(id));
-
-            if !provided {
-                errors.push(ValidationError::NotNullViolation {
-                    property: prop_name.clone(),
-                });
-            }
-        }
-    }
-
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
+    let missing = schema.properties.iter().find(|(name, def)| {
+        def.not_null && def.default.is_none() && value_of(name.as_str()).is_none()
+    });
+    Ok(match missing {
+        Some((name, _)) => Err(ValidationError::NotNullViolation {
+            property: name.clone(),
+        }),
+        None => Ok(()),
+    })
 }
 
-/// Check a node whose properties `value_of` answers against the presence and
-/// type constraints of its label, returning the first one it breaks.
-/// Uniqueness is the constraint's index's to decide, across nodes.
-pub fn check_node_constraints(
+/// Check a node whose properties `value_of` answers, lent or its own, against
+/// the presence and type constraints of its label, returning the first one it
+/// breaks. Uniqueness is the constraint's index's to decide, across nodes.
+pub fn check_node_constraints<V: Borrow<Value>>(
     schema: &LabelSchema,
-    value_of: &dyn Fn(&str) -> Option<Value>,
+    value_of: impl Fn(&str) -> Option<V>,
 ) -> Result<(), ValidationError> {
     for constraint in schema.constraints() {
         for property in &constraint.properties {
-            let value = value_of(property).filter(|v| !v.is_null());
-            let broken = match (&constraint.kind, &value) {
+            let value = value_of(property);
+            let value = value.as_ref().map(V::borrow).filter(|v| !v.is_null());
+            let broken = match (&constraint.kind, value) {
                 (_, None) => constraint.requires_presence(),
                 (ConstraintKind::Type(expected), Some(v)) => !value_matches_type(v, expected),
                 _ => false,

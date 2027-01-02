@@ -108,6 +108,8 @@ rustix = { version = "1", features = ["fs"] }
 file-id = "0.2"
 
 [dev-dependencies]
+# How often a waiting commit parked.
+coordinode-core = { workspace = true, features = ["test-hooks"] }
 tempfile = { workspace = true }
 proptest = { workspace = true }
 criterion = { workspace = true }

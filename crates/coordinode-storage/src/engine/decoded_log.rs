@@ -178,19 +178,13 @@ pub(crate) struct Reader<'r, 'b> {
 impl Reader<'_, '_> {
     /// What the reader's budget has left.
     fn room(&self) -> u64 {
-        debug_assert!(self.budget.memory_used() <= self.budget.memory_limit());
-        // A budget refuses every reservation past its limit.
-        self.budget.memory_limit() - self.budget.memory_used()
+        self.budget.memory_left()
     }
 
     /// The refusal of an entry of `requested` bytes the reader's budget
     /// cannot decode.
     fn out_of_memory(&self, requested: usize) -> StorageError {
-        StorageError::Budget(coordinode_core::budget::BudgetStop::Memory {
-            requested: requested as u64,
-            used: self.budget.memory_used(),
-            limit: self.budget.memory_limit(),
-        })
+        StorageError::Budget(self.budget.out_of_memory(requested as u64))
     }
 
     /// Room in `out` for `more` entries, charged to the reader before the
@@ -834,13 +828,8 @@ impl DecodedLog {
         let variant = &follower.variant;
         let mut out: Vec<Option<Arc<EntrySelection>>> = Vec::new();
         if !reader.reserve(&mut out, entries.len()) {
-            return Err(StorageError::Budget(
-                coordinode_core::budget::BudgetStop::Memory {
-                    requested: (entries.len() * core::mem::size_of::<Option<Arc<EntrySelection>>>())
-                        as u64,
-                    used: reader.budget.memory_used(),
-                    limit: reader.budget.memory_limit(),
-                },
+            return Err(reader.out_of_memory(
+                entries.len() * core::mem::size_of::<Option<Arc<EntrySelection>>>(),
             ));
         }
         let mut n = 0;
@@ -1040,13 +1029,7 @@ impl DecodedLog {
             let more = (max - out.len()).min(PAGE_STEP);
             if !reader.reserve(&mut out, more) {
                 if out.is_empty() {
-                    return Err(StorageError::Budget(
-                        coordinode_core::budget::BudgetStop::Memory {
-                            requested: core::mem::size_of::<Arc<DecodedEntry>>() as u64,
-                            used: reader.budget.memory_used(),
-                            limit: reader.budget.memory_limit(),
-                        },
-                    ));
+                    return Err(reader.out_of_memory(core::mem::size_of::<Arc<DecodedEntry>>()));
                 }
                 break;
             }

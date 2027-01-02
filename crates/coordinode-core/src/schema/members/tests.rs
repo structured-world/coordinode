@@ -1,6 +1,22 @@
 use rmpv::Value;
 
-use super::{MemberError, check_members, prepare, same_document, same_prepared};
+use super::{MemberError, check_members};
+use crate::budget::{BatchedWork, BudgetStop, CHECK_EVERY, QueryBudget, Unmetered};
+
+fn same_document(a: &Value, b: &Value, sets: &[&[&str]]) -> bool {
+    let Ok(same) = super::same_document(a, b, sets, &mut Unmetered);
+    same
+}
+
+fn prepare(value: &Value, sets: &[&[&str]]) -> Value {
+    let Ok(prepared) = super::prepare(value, sets, &mut Unmetered);
+    prepared
+}
+
+fn same_prepared(a: &Value, b: &Value, prepared: &Value, sets: &[&[&str]]) -> bool {
+    let Ok(same) = super::same_prepared(a, b, prepared, sets, &mut Unmetered);
+    same
+}
 
 fn s(text: &str) -> Value {
     Value::from(text)
@@ -322,6 +338,117 @@ fn what_stands_at_a_declared_path_is_a_list_or_absent() {
             path: "ops".to_string()
         })
     );
+}
+
+/// What a comparison of `a` and `b` answers within `limit` bytes, and the most
+/// it held of them. Nothing is held once it is over, whatever the answer.
+fn within(limit: u64, a: &Value, b: &Value, sets: &[&[&str]]) -> (Result<bool, BudgetStop>, u64) {
+    let budget = QueryBudget::new(limit);
+    let mut compared = BatchedWork::new(&budget);
+    let same = super::same_document(a, b, sets, &mut compared);
+    if same.is_ok() {
+        assert_eq!(budget.memory_used(), 0, "settled");
+    }
+    drop(compared);
+    assert_eq!(budget.memory_used(), 0, "given back");
+    (same, budget.memory_peak())
+}
+
+/// A comparison pays for what it makes and for nothing else: fields in
+/// another order take a list of references, not a copy of the values; only
+/// the members of a declared list in another order are copied, both sides of
+/// them. With one byte less than it needs it is refused, never answered.
+/// Bug prevented: both documents were paid for four times over, whatever was
+/// made of them.
+#[test]
+fn a_comparison_pays_for_what_it_makes() {
+    const LARGE: usize = 1 << 20;
+    let large = || s(&"x".repeat(LARGE));
+    let same_order = map(vec![("text", large()), ("ops", list(vec![s("a"), s("b")]))]);
+    let fields_moved = map(vec![("ops", list(vec![s("a"), s("b")])), ("text", large())]);
+    let (same, peak) = within(0, &same_order, &same_order, NONE);
+    assert_eq!((same, peak), (Ok(true), 0), "nothing is made");
+    let (same, peak) = within(1 << 10, &same_order, &fields_moved, NONE);
+    assert_eq!(same, Ok(true));
+    assert!(peak > 0, "two lists of references");
+
+    let members = |first: &str, second: &str| {
+        let of = |mark: &str| s(&format!("{mark}{}", "x".repeat(LARGE)));
+        map(vec![("ops", list(vec![of(first), of(second)]))])
+    };
+    let (given, moved) = (members("a", "b"), members("b", "a"));
+    let (same, peak) = within(u64::MAX, &given, &moved, OPS);
+    assert_eq!(same, Ok(true));
+    let copies = 4 * LARGE as u64;
+    assert!(
+        (copies..copies + 1024).contains(&peak),
+        "{peak}: each member once"
+    );
+    assert_eq!(within(peak, &given, &moved, OPS).0, Ok(true));
+    let refused = within(peak - 1, &given, &moved, OPS).0;
+    assert!(
+        matches!(refused, Err(BudgetStop::Memory { .. })),
+        "{refused:?}"
+    );
+    // By position they are other lists, told so without a copy.
+    assert_eq!(within(0, &given, &moved, NONE), (Ok(false), 0));
+}
+
+/// Comparing large documents ends where the statement is stopped, in place
+/// and in the order of the members alike.
+#[test]
+fn a_comparison_of_large_documents_is_cancelled() {
+    const MEMBERS: u64 = 64 * CHECK_EVERY;
+    let ops = |order: &mut dyn Iterator<Item = u64>| {
+        map(vec![("ops", list(order.map(Value::from).collect()))])
+    };
+    let up = ops(&mut (0..MEMBERS));
+    let down = ops(&mut (0..MEMBERS).rev());
+    for (other, sets) in [(&up, NONE), (&down, OPS)] {
+        let budget = QueryBudget::new(u64::MAX);
+        budget.cancel();
+        let mut compared = BatchedWork::new(&budget);
+        let stopped = super::same_document(&up, other, sets, &mut compared);
+        assert_eq!(stopped, Err(BudgetStop::Cancelled));
+        drop(compared);
+        assert!(budget.work_done() <= 2 * CHECK_EVERY, "it ended at once");
+        assert_eq!(budget.memory_used(), 0, "given back");
+    }
+    assert_eq!(within(u64::MAX, &up, &down, OPS).0, Ok(true));
+}
+
+/// Putting the members of a large list in order ends where the statement is
+/// stopped, before they are all copied: each is counted before it is copied.
+/// Bug prevented: every member was copied, and only sorting them was counted.
+#[test]
+fn members_are_counted_before_they_are_copied() {
+    const MEMBERS: usize = 64 * CHECK_EVERY as usize;
+    const TEXT: usize = 256;
+    let value = map(vec![(
+        "ops",
+        list(
+            (0..MEMBERS)
+                .rev()
+                .map(|at| s(&format!("{at:0TEXT$}")))
+                .collect(),
+        ),
+    )]);
+    let budget = QueryBudget::new(u64::MAX);
+    budget.cancel();
+    let mut preparing = BatchedWork::new(&budget);
+    let stopped = super::prepare(&value, OPS, &mut preparing);
+    assert_eq!(stopped, Err(BudgetStop::Cancelled));
+    drop(preparing);
+    assert!(budget.work_done() <= 2 * CHECK_EVERY, "it ended at once");
+    // The list the copies go into has room for all of them; the texts were
+    // not copied.
+    let slots = MEMBERS * size_of::<Value>();
+    let copied = budget.memory_peak() - slots as u64;
+    assert!(
+        copied <= 2 * CHECK_EVERY * TEXT as u64 + 1024,
+        "{copied} bytes of texts"
+    );
+    assert_eq!(budget.memory_used(), 0, "given back");
 }
 
 /// A value prepared once compares as the value itself does, against every

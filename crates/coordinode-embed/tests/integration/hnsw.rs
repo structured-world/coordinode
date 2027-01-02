@@ -2720,6 +2720,85 @@ fn order_by_reads_variables_the_projection_drops() {
     assert_eq!(names, vec![want("p0"), want("p1"), want("p2")]);
 }
 
+/// Each row is ranked by its own query vector when the query reads the row:
+/// two nodes of one vector whose queries are `[1, 0]` and `[4, 4]` are at 0
+/// and at 5, as a plain sort of the same key has them. The farther one is
+/// created first, so that a tie would put it first. Bug prevented: the query
+/// of the first row was used for both.
+#[test]
+fn a_query_vector_of_the_row_ranks_that_row() {
+    use coordinode_core::graph::types::Value;
+    for indexed in [false, true] {
+        let mut db = Database::open_in_memory().expect("open");
+        if indexed {
+            db.execute_cypher("CREATE VECTOR INDEX t_e ON :T(e) OPTIONS {metric: \"l2\"}")
+                .expect("index");
+        }
+        for (i, q) in [(1, "4.0, 4.0"), (2, "1.0, 0.0")] {
+            let (a, b) = q.split_once(", ").expect("a pair");
+            db.execute_cypher(&format!(
+                "CREATE (:T {{i: {i}, e: [1.0, 0.0], q: [{q}], a: {a}, b: {b}}})"
+            ))
+            .expect("node");
+        }
+        for query in ["n.q", "[n.a, n.b]"] {
+            let key = format!("vector_distance(n.e, {query})");
+            for (limit, want) in [(2, vec![(2, 0.0), (1, 5.0)]), (1, vec![(2, 0.0)])] {
+                for statement in [
+                    format!(
+                        "MATCH (n:T) WITH n.i AS i, {key} AS d ORDER BY d LIMIT {limit} \
+                         RETURN i, d"
+                    ),
+                    format!("MATCH (n:T) RETURN n.i AS i, {key} AS d ORDER BY {key} LIMIT {limit}"),
+                    format!(
+                        "MATCH (n:T) RETURN n.i AS i, {key} AS d ORDER BY {key} + 0.0 \
+                         LIMIT {limit}"
+                    ),
+                ] {
+                    let rows = db.execute_cypher(&statement).expect(&statement);
+                    let got: Vec<(i64, f64)> = rows
+                        .iter()
+                        .map(|row| match (&row["i"], &row["d"]) {
+                            (Value::Int(i), Value::Float(d)) => (*i, *d),
+                            other => panic!("{statement}: {other:?}"),
+                        })
+                        .collect();
+                    assert_eq!(got, want, "indexed {indexed}: {statement}");
+                }
+            }
+        }
+    }
+}
+
+/// A vector the metric cannot evaluate fails the ordering wherever its row
+/// would stand, as it fails a plain sort of the same key: also when rows
+/// without a vector, which come first descending, already fill the limit.
+/// Bug prevented: the rows without a vector took the whole limit and the
+/// zero vector was never looked at.
+#[test]
+fn a_vector_out_of_the_domain_fails_an_ordering_others_fill() {
+    use coordinode_embed::DatabaseError;
+    use coordinode_vector::hnsw::VectorDomainError;
+    let mut db = Database::open_in_memory().expect("open");
+    db.execute_cypher("CREATE (:T {i: 1}), (:T {i: 2, e: [0.0, 0.0]})")
+        .expect("nodes");
+    let key = "vector_similarity(n.e, [1.0, 0.0])";
+    for statement in [
+        format!("MATCH (n:T) RETURN n.i AS i ORDER BY {key} + 0.0 DESC LIMIT 1"),
+        format!("MATCH (n:T) RETURN n.i AS i ORDER BY {key} DESC LIMIT 1"),
+        format!("MATCH (n:T) WITH n, {key} AS s ORDER BY s DESC LIMIT 1 RETURN n.i AS i"),
+    ] {
+        let refused = db.execute_cypher(&statement).expect_err(&statement);
+        assert!(
+            matches!(
+                refused,
+                DatabaseError::VectorDomain(VectorDomainError::ZeroVectorCosine)
+            ),
+            "{statement}: {refused:?}"
+        );
+    }
+}
+
 /// Rows without a vector keep their place in a vector ordering, as NULL keys
 /// do in any ORDER BY: after every score ascending, before every score
 /// descending, in scan order among themselves; a NULL query vector makes
